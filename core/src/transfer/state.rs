@@ -120,13 +120,17 @@ impl StagedFileHandle {
         }
     }
 
-    pub fn mark_chunk_completed(&mut self, chunk_index: u32) -> Result<()> {
+    pub fn mark_chunk_in_memory(&mut self, chunk_index: u32) {
         let mut state = FileResumeState {
             file_id: self.file_id,
             completed_bitmap: std::mem::take(&mut self.meta.completed_bitmap),
         };
         state.mark_completed(chunk_index);
         self.meta.completed_bitmap = state.completed_bitmap;
+    }
+
+    pub fn mark_chunk_completed(&mut self, chunk_index: u32) -> Result<()> {
+        self.mark_chunk_in_memory(chunk_index);
         self.persist()
     }
 
