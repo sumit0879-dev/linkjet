@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 #[derive(Debug)]
@@ -389,6 +389,8 @@ pub async fn send_transfer(
             tls.write_all(&encode_chunk_header(&ChunkHeader::eof()))
                 .await?;
             tls.flush().await?;
+            let mut ack = [0u8; 1];
+            let _ = tls.read_exact(&mut ack).await;
             let _ = tls.shutdown().await;
             Ok::<(), anyhow::Error>(())
         }));

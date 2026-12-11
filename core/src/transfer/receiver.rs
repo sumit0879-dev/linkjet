@@ -666,5 +666,8 @@ async fn handle_data_stream(
         callbacks.on_transfer_progress(transfer_id, done_bytes, transfer.total_bytes, bps);
     }
 
+    let _ = tls.write_all(&[0xAC]).await;
+    let _ = tls.flush().await;
+    let _ = tls.shutdown().await;
     Ok(())
 }
