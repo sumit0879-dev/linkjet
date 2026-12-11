@@ -36,6 +36,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = "0.26"
 rcgen = "0.13"
 socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.13"
 hex = "0.4"
 uniffi = { version = "0.28", features = ["tokio"] }
 
