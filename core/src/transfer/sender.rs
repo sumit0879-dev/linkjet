@@ -182,9 +182,13 @@ pub async fn send_transfer(
         files: prepared.iter().map(|p| p.meta.clone()).collect(),
     };
     write_control_msg(&mut ctrl_tls, &ControlMsg::TransferOffer(offer)).await?;
+    tracing::info!("sender: TransferOffer sent");
 
     let accept = match read_control_msg(&mut ctrl_tls).await? {
-        ControlMsg::TransferAccept(a) => a,
+        ControlMsg::TransferAccept(a) => {
+            tracing::info!("sender: TransferAccept received");
+            a
+        },
         ControlMsg::TransferRejected { reason, .. } => {
             return Err(anyhow!("transfer rejected: {reason:?}"));
         }
@@ -393,8 +397,10 @@ pub async fn send_transfer(
     for w in workers {
         w.await??;
     }
+    tracing::info!("sender: all data workers joined");
 
     let full_hashes = full_hashes_fut.await??;
+    tracing::info!("sender: full hashes computed, sending FileTrailer(s)");
     {
         let mut w = ctrl_write.lock().await;
         for (file_id, full_blake3) in full_hashes {
@@ -409,12 +415,14 @@ pub async fn send_transfer(
             .await?;
         }
     }
+    tracing::info!("sender: waiting for TransferComplete");
 
     let final_res = done_rx
         .await
         .map_err(|_| anyhow!("control channel dropped before TransferComplete"))?;
     ping_stop.notify_waiters();
     final_res?;
+    tracing::info!("sender: TransferComplete received");
 
     Ok(transfer_id)
 }

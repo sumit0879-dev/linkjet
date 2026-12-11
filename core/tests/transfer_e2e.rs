@@ -34,6 +34,7 @@ impl ReceiverCallbacks for TestCallbacks {
 
 #[tokio::test]
 async fn parallel_tls_transfer_preserves_folders_and_verifies_blake3() {
+    let _ = tracing_subscriber::fmt::try_init();
     let dir_a = tempdir().unwrap();
     let dir_b = tempdir().unwrap();
 
@@ -112,15 +113,19 @@ async fn parallel_tls_transfer_preserves_folders_and_verifies_blake3() {
         },
     ];
 
-    send_transfer(
-        addr_b,
-        id_b.fingerprint,
-        tls_a.client,
-        hooks,
-        sources,
-        None,
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        send_transfer(
+            addr_b,
+            id_b.fingerprint,
+            tls_a.client,
+            hooks,
+            sources,
+            None,
+        ),
     )
     .await
+    .expect("transfer timed out")
     .unwrap();
 
     let recv_big = save_b.join("LinkJet/Trip/video.bin");
@@ -202,6 +207,7 @@ async fn unconfigured_destination_rejects_cleanly() {
 
 #[tokio::test]
 async fn auto_resume_skips_already_completed_chunks() {
+    let _ = tracing_subscriber::fmt::try_init();
     use linkjet_core::storage::compute_quick_hash;
     use linkjet_core::transfer::state::TransferStateStore;
     use linkjet_core::transfer::stream_io::pwrite_all;
@@ -273,18 +279,22 @@ async fn auto_resume_skips_already_completed_chunks() {
     .await
     .unwrap();
 
-    send_transfer(
-        server_b.local_addr(),
-        id_b.fingerprint,
-        tls_a.client,
-        hooks,
-        vec![SendSource::FilePath {
-            abs_path: src_file,
-            rel_path: PathBuf::from("resume_me.bin"),
-        }],
-        None,
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        send_transfer(
+            server_b.local_addr(),
+            id_b.fingerprint,
+            tls_a.client,
+            hooks,
+            vec![SendSource::FilePath {
+                abs_path: src_file,
+                rel_path: PathBuf::from("resume_me.bin"),
+            }],
+            None,
+        ),
     )
     .await
+    .expect("resume transfer timed out")
     .unwrap();
 
     assert_eq!(fs::read(save_b.join("resume_me.bin")).unwrap(), data);

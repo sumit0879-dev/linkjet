@@ -434,6 +434,7 @@ async fn handle_control_stream(
                     continue;
                 };
 
+                tracing::info!("receiver: FileTrailer received for file_id={file_id}");
                 loop {
                     let notified = entry.all_chunks_done.notified();
                     tokio::pin!(notified);
@@ -443,6 +444,7 @@ async fn handle_control_stream(
                     }
                     notified.await;
                 }
+                tracing::info!("receiver: all chunks present for file_id={file_id}");
 
                 // Verify full-file BLAKE3 in blocking pool (bounded 256 KB buffer)
                 let part_path = entry.part_path.clone();
@@ -554,10 +556,12 @@ async fn handle_control_stream(
                 .await?;
 
                 let committed = tr.committed_count.fetch_add(1, Ordering::AcqRel) + 1;
+                tracing::info!("receiver: committed file_id={file_id} ({committed}/{})", tr.files.len());
                 if committed as usize == tr.files.len() {
                     active_transfers.lock().await.remove(&transfer_id);
                     callbacks.on_transfer_complete(transfer_id);
                     write_control_msg(&mut tls, &ControlMsg::TransferComplete { transfer_id }).await?;
+                    tracing::info!("receiver: TransferComplete sent");
                     break;
                 }
             }

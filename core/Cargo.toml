@@ -42,3 +42,4 @@ uniffi = { version = "0.28", features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3"
+tracing-subscriber = "0.3"

@@ -21,7 +21,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
-        run: cargo test --workspace
+        env:
+          RUST_LOG: info
+        run: cargo test --workspace -- --nocapture
 
   build-windows:
     name: Build Windows Tray Exe
