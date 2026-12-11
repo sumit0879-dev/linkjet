@@ -70,11 +70,12 @@ jobs:
 
       - name: Generate UniFFI Kotlin bindings
         run: |
-          cargo build --release -p linkjet-core
+          cargo build -p linkjet-core
           cargo run --release -p linkjet-core --features cli --bin uniffi-bindgen -- generate \
-            --library target/release/liblinkjet_core.so \
+            --library target/debug/liblinkjet_core.so \
             --language kotlin \
             --out-dir android-app/app/src/main/java
+          find android-app/app/src/main/java/uniffi -type f
 
       - name: Build Rust core .so for Android ABIs
         run: |

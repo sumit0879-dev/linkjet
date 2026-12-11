@@ -1,11 +1,10 @@
 use std::path::PathBuf;
-use windows::core::Interface;
+use windows::core::{Interface, VARIANT};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
 };
@@ -57,7 +56,7 @@ pub fn get_active_explorer_selection() -> Vec<PathBuf> {
                         };
                         let Ok(view) = browser.QueryActiveShellView() else { continue; };
                         let Ok(fv) = view.cast::<IFolderView2>() else { continue; };
-                        let Ok(arr) = fv.Items::<IShellItemArray>(SVGIO_SELECTION.0 as u32) else {
+                        let Ok(arr) = fv.Items::<IShellItemArray>(SVGIO_SELECTION) else {
                             continue;
                         };
                         let Ok(item_count) = arr.GetCount() else { continue; };

@@ -1,4 +1,4 @@
-use linkjet_core::config::{AppConfig, ConfigStore, TrustedPeer};
+use linkjet_core::config::{ConfigStore, TrustedPeer};
 use linkjet_core::crypto::{
     compute_pin_proof, generate_pin, sha256_fingerprint, DeviceIdentity, PairingResponder,
 };
