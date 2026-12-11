@@ -3,7 +3,14 @@ resolver = "2"
 members = [
     "protocol",
     "core",
+    "windows-app",
 ]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
 
 [workspace.package]
 version = "0.1.0"
