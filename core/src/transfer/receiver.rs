@@ -113,7 +113,7 @@ impl TransferServer {
                         let active_transfers = active_transfers.clone();
 
                         tokio::spawn(async move {
-                            let _ = handle_connection(
+                            if let Err(e) = handle_connection(
                                 tcp,
                                 acceptor,
                                 identity,
@@ -124,7 +124,10 @@ impl TransferServer {
                                 callbacks,
                                 active_transfers,
                             )
-                            .await;
+                            .await
+                            {
+                                tracing::error!("receiver connection error: {e:?}");
+                            }
                         });
                     }
                 }
@@ -599,15 +602,18 @@ async fn handle_data_stream(
 
     let mut hdr_buf = [0u8; ChunkHeader::WIRE_SIZE];
     let mut chunk_buf = vec![0u8; CHUNK_SIZE];
+    tracing::info!("receiver: data stream loop started stream={_stream_idx}");
 
     loop {
         tls.read_exact(&mut hdr_buf).await?;
         let hdr = decode_chunk_header(&hdr_buf)?;
         if hdr.is_eof() {
+            tracing::info!("receiver: data stream EOF stream={_stream_idx}");
             break;
         }
         let len = hdr.payload_len as usize;
         tls.read_exact(&mut chunk_buf[..len]).await?;
+        tracing::info!("receiver: got chunk file={} idx={} len={}", hdr.file_id, hdr.chunk_index, len);
 
         let actual_hash = *blake3::hash(&chunk_buf[..len]).as_bytes();
         if actual_hash != hdr.chunk_blake3 {

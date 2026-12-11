@@ -70,6 +70,7 @@ pub trait CoreEventSink: Send + Sync + 'static {
     fn on_event(&self, event: CoreEvent);
 }
 
+#[allow(dead_code)]
 struct PendingOutgoingPair {
     peer: DiscoveredPeer,
     nonce_a: [u8; 16],
