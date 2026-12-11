@@ -20,6 +20,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 static CRYPTO_INIT: Once = Once::new();
 
+#[allow(deprecated)]
 pub fn ensure_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -163,6 +164,7 @@ struct TofuCertVerifier {
 }
 
 impl TofuCertVerifier {
+    #[allow(deprecated)]
     fn new() -> Self {
         ensure_crypto_provider();
         Self {

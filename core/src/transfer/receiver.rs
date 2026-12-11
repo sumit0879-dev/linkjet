@@ -256,12 +256,12 @@ async fn handle_control_stream(
                 .await?;
             }
             ControlMsg::PairVerify(verify) => {
-                if let Some((dev_id, dev_name, platform, ref mut resp)) = pairing_responder {
+                if let Some((dev_id, ref dev_name, platform, ref mut resp)) = pairing_responder {
                     match resp.verify(&verify.hmac_proof) {
                         Ok(true) => {
                             let trusted = TrustedPeer {
                                 device_id: dev_id,
-                                device_name: dev_name,
+                                device_name: dev_name.clone(),
                                 platform,
                                 cert_fingerprint: peer_fp,
                             };
@@ -483,7 +483,7 @@ async fn handle_control_stream(
                     let guard = committer.lock().unwrap();
                     guard.commit_file(&entry.part_path, &entry.sanitized_rel, use_subfolder)?
                 };
-                if let Ok(mut s) = entry.state.lock() {
+                if let Ok(s) = entry.state.lock() {
                     let _ = s.persist();
                 }
                 // Remove .linkjet-state file
