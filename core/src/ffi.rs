@@ -375,28 +375,30 @@ impl LinkJetEngineHandle {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub fn send_fd_items(&self, items: Vec<FfiSendFdItem>) -> std::result::Result<(), EngineFfiError> {
-        use std::os::unix::io::FromRawFd;
-        let mut sources = Vec::with_capacity(items.len());
-        for item in items {
-            let rel = sanitize_rel_path(&item.rel_path)?;
-            // SAFETY: Kotlin detaches ParcelFileDescriptor ownership directly to Rust core.
-            let file = unsafe { std::fs::File::from_raw_fd(item.raw_fd) };
-            sources.push(SendSource::RawFd {
-                file: Arc::new(file),
-                rel_path: rel,
-                size: item.size,
-            });
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let mut sources = Vec::with_capacity(items.len());
+            for item in items {
+                let rel = sanitize_rel_path(&item.rel_path)?;
+                // SAFETY: Kotlin detaches ParcelFileDescriptor ownership directly to Rust core.
+                let file = unsafe { std::fs::File::from_raw_fd(item.raw_fd) };
+                sources.push(SendSource::RawFd {
+                    file: Arc::new(file),
+                    rel_path: rel,
+                    size: item.size,
+                });
+            }
+            self.engine.send_sources(sources)?;
+            Ok(())
         }
-        self.engine.send_sources(sources)?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    pub fn send_fd_items(&self, _items: Vec<FfiSendFdItem>) -> std::result::Result<(), EngineFfiError> {
-        Err(EngineFfiError::Message {
-            msg: "send_fd_items is only supported on Unix/Android".to_string(),
-        })
+        #[cfg(not(unix))]
+        {
+            let _ = items;
+            Err(EngineFfiError::Message {
+                msg: "send_fd_items is only supported on Unix/Android".to_string(),
+            })
+        }
     }
 }
