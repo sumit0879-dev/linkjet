@@ -1,0 +1,43 @@
+[package]
+name = "linkjet-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "linkjet_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[dependencies]
+linkjet-protocol = { path = "../protocol" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+blake3.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+rand.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rcgen = "0.13"
+socket2 = { version = "0.5", features = ["all"] }
+hex = "0.4"
+uniffi = { version = "0.28", features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"

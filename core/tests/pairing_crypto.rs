@@ -1,0 +1,69 @@
+use linkjet_core::config::{AppConfig, ConfigStore, TrustedPeer};
+use linkjet_core::crypto::{
+    compute_pin_proof, generate_pin, sha256_fingerprint, DeviceIdentity, PairingResponder,
+};
+use linkjet_protocol::discovery::Platform;
+use tempfile::tempdir;
+use uuid::Uuid;
+
+#[test]
+fn identity_persists_with_identical_fingerprint() {
+    let dir = tempdir().unwrap();
+    let id1 = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    let id2 = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    assert_eq!(id1.fingerprint, id2.fingerprint);
+    assert_eq!(sha256_fingerprint(&id1.cert_der), id1.fingerprint);
+}
+
+#[test]
+fn config_store_roundtrip_and_unpair() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    let mut cfg = store.load_or_init("MyLaptop", Platform::Windows).unwrap();
+    assert!(cfg.save_dir.is_none(), "save_dir must not be hardcoded");
+    assert!(cfg.trusted_peer.is_none());
+
+    cfg.save_dir = Some(dir.path().join("PickedDownloads"));
+    cfg.use_linkjet_subfolder = true;
+    cfg.trusted_peer = Some(TrustedPeer {
+        device_id: Uuid::new_v4(),
+        device_name: "Pixel".to_string(),
+        platform: Platform::Android,
+        cert_fingerprint: [0x22; 32],
+    });
+    store.save(&cfg).unwrap();
+
+    let reloaded = store.load_or_init("Ignored", Platform::Windows).unwrap();
+    assert_eq!(reloaded.save_dir, cfg.save_dir);
+    assert_eq!(reloaded.trusted_peer, cfg.trusted_peer);
+
+    let unpaired = store.unpair().unwrap();
+    assert!(unpaired.trusted_peer.is_none());
+}
+
+#[test]
+fn pairing_pin_proof_and_lockout_enforced() {
+    let pin = generate_pin();
+    assert_eq!(pin.len(), 4);
+    assert!(pin.chars().all(|c| c.is_ascii_digit()));
+
+    let nonce_a = [0x11; 16];
+    let nonce_b = [0x22; 16];
+    let init_fp = [0xAA; 32];
+    let recv_fp = [0xBB; 32];
+
+    let mut responder = PairingResponder::new(pin.clone(), nonce_a, nonce_b, init_fp, recv_fp);
+
+    let wrong = compute_pin_proof("9999", &nonce_a, &nonce_b, &init_fp, &recv_fp);
+    let good = compute_pin_proof(&pin, &nonce_a, &nonce_b, &init_fp, &recv_fp);
+    if wrong != good {
+        assert!(!responder.verify(&wrong).unwrap());
+        assert!(!responder.verify(&wrong).unwrap());
+        assert!(!responder.verify(&wrong).unwrap());
+        let err = responder.verify(&good).expect_err("4th attempt must lock out");
+        assert!(err.to_string().contains("locked"));
+    }
+
+    let mut fresh = PairingResponder::new(pin.clone(), nonce_a, nonce_b, init_fp, recv_fp);
+    assert!(fresh.verify(&good).unwrap());
+}
