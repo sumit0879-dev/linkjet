@@ -5,12 +5,12 @@ use linkjet_protocol::constants::MAX_CONTROL_FRAME;
 use linkjet_protocol::transfer::{decode_control_frame, encode_control_frame, ControlMsg};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::SockRef;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -21,31 +21,16 @@ pub async fn connect_tls(
     is_data: bool,
     hooks: &dyn NetworkHooks,
 ) -> Result<(ClientTlsStream<TcpStream>, [u8; 32])> {
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
     } else {
-        Domain::IPV6
+        TcpSocket::new_v6()?
     };
-    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    configure_socket(&sock, is_data, hooks)?;
-    sock.set_nonblocking(true)?;
-
-    let connect_res = sock.connect(&addr.into());
-    match connect_res {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-            || e.raw_os_error() == Some(115) // EINPROGRESS
-            || e.raw_os_error() == Some(10035) // WSAEWOULDBLOCK
-        => {}
-        Err(e) => return Err(e.into()),
+    {
+        let sock_ref = SockRef::from(&socket);
+        configure_socket(&sock_ref, is_data, hooks)?;
     }
-
-    let std_stream: std::net::TcpStream = sock.into();
-    let tcp = TcpStream::from_std(std_stream)?;
-    tcp.writable().await?;
-    if let Some(err) = tcp.take_error()? {
-        return Err(err.into());
-    }
+    let tcp = socket.connect(addr).await.context("TCP connect")?;
 
     let connector = TlsConnector::from(client_cfg);
     let sni = ServerName::try_from("linkjet.local")

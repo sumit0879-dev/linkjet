@@ -15,7 +15,7 @@ use linkjet_protocol::transfer::{
 };
 use rand::RngCore;
 use rustls::ServerConfig;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::SockRef;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Notify;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::TlsAcceptor;
@@ -43,7 +43,7 @@ pub trait ReceiverCallbacks: Send + Sync + 'static {
 struct ActiveFileEntry {
     meta: FileMeta,
     sanitized_rel: PathBuf,
-    part_file: Arc<File>,
+    part_file: Mutex<Option<Arc<File>>>,
     part_path: PathBuf,
     state: Mutex<StagedFileHandle>,
     dirty_chunks: Mutex<u32>,
@@ -77,20 +77,18 @@ impl TransferServer {
         hooks: Arc<dyn NetworkHooks>,
         callbacks: Arc<dyn ReceiverCallbacks>,
     ) -> Result<Self> {
-        let domain = if bind_addr.is_ipv4() {
-            Domain::IPV4
+        let socket = if bind_addr.is_ipv4() {
+            TcpSocket::new_v4()?
         } else {
-            Domain::IPV6
+            TcpSocket::new_v6()?
         };
-        let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-        sock.set_reuse_address(true)?;
-        configure_socket(&sock, false, hooks.as_ref())?;
-        sock.set_nonblocking(true)?;
-        sock.bind(&bind_addr.into())?;
-        sock.listen(64)?;
-
-        let std_listener: std::net::TcpListener = sock.into();
-        let listener = TcpListener::from_std(std_listener)?;
+        socket.set_reuseaddr(true)?;
+        {
+            let sock_ref = SockRef::from(&socket);
+            configure_socket(&sock_ref, false, hooks.as_ref())?;
+        }
+        socket.bind(bind_addr)?;
+        let listener = socket.listen(64)?;
         let local_addr = listener.local_addr()?;
 
         let acceptor = TlsAcceptor::from(server_cfg);
@@ -387,7 +385,7 @@ async fn handle_control_stream(
                         Arc::new(ActiveFileEntry {
                             meta: fmeta.clone(),
                             sanitized_rel: sanitized,
-                            part_file,
+                            part_file: Mutex::new(Some(part_file)),
                             part_path,
                             state: Mutex::new(handle),
                             dirty_chunks: Mutex::new(0),
@@ -475,13 +473,34 @@ async fn handle_control_stream(
                     break;
                 }
 
+                // Release open part_file handle before renaming/moving on Windows
+                *entry.part_file.lock().unwrap() = None;
+
                 let use_subfolder = app_cfg
                     .lock()
                     .map(|c| c.use_linkjet_subfolder)
                     .unwrap_or(false);
-                let final_path = {
-                    let guard = committer.lock().unwrap();
-                    guard.commit_file(&entry.part_path, &entry.sanitized_rel, use_subfolder)?
+                let mut final_path = None;
+                let mut last_err = None;
+                for _ in 0..10 {
+                    let res = {
+                        let guard = committer.lock().unwrap();
+                        guard.commit_file(&entry.part_path, &entry.sanitized_rel, use_subfolder)
+                    };
+                    match res {
+                        Ok(p) => {
+                            final_path = Some(p);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                    }
+                }
+                let final_path = match final_path {
+                    Some(p) => p,
+                    None => return Err(last_err.unwrap()),
                 };
                 if let Ok(s) = entry.state.lock() {
                     let _ = s.persist();
@@ -603,7 +622,13 @@ async fn handle_data_stream(
 
         let offset = hdr.chunk_index as u64 * entry.meta.chunk_size as u64;
         let data = chunk_buf[..len].to_vec();
-        let file = entry.part_file.clone();
+        let file = entry
+            .part_file
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| anyhow!("part file already closed"))?;
         tokio::task::spawn_blocking(move || pwrite_all(&file, offset, &data)).await??;
 
         let done_chunks = entry.completed_chunks.fetch_add(1, Ordering::AcqRel) + 1;
