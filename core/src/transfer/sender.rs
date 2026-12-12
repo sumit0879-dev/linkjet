@@ -1,6 +1,8 @@
 use crate::pacing::BandwidthPacer;
 use crate::storage::compute_quick_hash;
-use crate::transfer::stream_io::{connect_tls, pread_exact, read_control_msg, write_control_msg};
+use crate::transfer::stream_io::{
+    connect_tls, pread_exact, read_control_msg, write_control_msg, ControlFrameReader,
+};
 use anyhow::{anyhow, Result};
 use linkjet_protocol::constants::{
     CHUNK_SIZE, DEFAULT_STREAMS, IO_SLICE_SIZE, RTT_PING_INTERVAL_MS, STREAM_ROLE_CONTROL,
@@ -19,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, watch, Mutex};
 
 #[derive(Debug)]
 pub enum SendSource {
@@ -100,8 +102,36 @@ pub async fn send_transfer(
     sources: Vec<SendSource>,
     reporter: Option<Arc<dyn ProgressReporter>>,
 ) -> Result<[u8; 16]> {
+    send_transfer_with_cancel(peer_addr, peer_fp, client_cfg, hooks, sources, reporter, None).await
+}
+
+pub async fn send_transfer_with_cancel(
+    peer_addr: SocketAddr,
+    peer_fp: [u8; 32],
+    client_cfg: Arc<ClientConfig>,
+    hooks: Arc<dyn crate::net_utils::NetworkHooks>,
+    sources: Vec<SendSource>,
+    reporter: Option<Arc<dyn ProgressReporter>>,
+    external_cancel: Option<watch::Receiver<bool>>,
+) -> Result<[u8; 16]> {
     if sources.is_empty() {
         return Err(anyhow!("no files to send"));
+    }
+
+    let (local_cancel_tx, mut local_cancel_rx) = watch::channel(false);
+    if let Some(mut ext) = external_cancel {
+        if *ext.borrow() {
+            return Err(anyhow!("Transfer cancelled by user"));
+        }
+        let tx = local_cancel_tx.clone();
+        tokio::spawn(async move {
+            while ext.changed().await.is_ok() {
+                if *ext.borrow() {
+                    let _ = tx.send(true);
+                    break;
+                }
+            }
+        });
     }
 
     let mut transfer_id = [0u8; 16];
@@ -188,7 +218,7 @@ pub async fn send_transfer(
         ControlMsg::TransferAccept(a) => {
             tracing::info!("sender: TransferAccept received");
             a
-        },
+        }
         ControlMsg::TransferRejected { reason, .. } => {
             return Err(anyhow!("transfer rejected: {reason:?}"));
         }
@@ -220,64 +250,64 @@ pub async fn send_transfer(
         }
     }
 
-    let (mut ctrl_read, ctrl_write_raw) = tokio::io::split(ctrl_tls);
-    let ctrl_write = Arc::new(Mutex::new(ctrl_write_raw));
-    let pacer = Arc::new(BandwidthPacer::new(125_000_000.0)); // 125 MB/s initial ceiling
+    let pacer = Arc::new(BandwidthPacer::new(125_000_000.0));
+    let (ctrl_out_tx, mut ctrl_out_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<()>>();
 
-    // Spawn RTT probe loop
-    let ping_stop = Arc::new(tokio::sync::Notify::new());
-    let ping_epoch = Instant::now();
-    {
-        let ctrl_write = ctrl_write.clone();
-        let ping_stop = ping_stop.clone();
-        tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_millis(RTT_PING_INTERVAL_MS));
-            loop {
-                tokio::select! {
-                    _ = ping_stop.notified() => break,
-                    _ = iv.tick() => {
-                        let ts = ping_epoch.elapsed().as_micros() as u64;
-                        let mut w = ctrl_write.lock().await;
-                        if write_control_msg(&mut *w, &ControlMsg::Ping(ts)).await.is_err() {
-                            break;
+    // Single-owner cancel-safe control stream task (eliminates tokio::io::split BiLock contention)
+    let pacer_for_pong = pacer.clone();
+    let cancel_tx_for_ctrl = local_cancel_tx.clone();
+    let mut cancel_rx_for_ctrl = local_cancel_rx.clone();
+    let mut ctrl_task = tokio::spawn(async move {
+        let mut reader = ControlFrameReader::new();
+        let mut ping_iv = tokio::time::interval(Duration::from_millis(RTT_PING_INTERVAL_MS));
+        let ping_epoch = Instant::now();
+        let result: Result<()> = loop {
+            if *cancel_rx_for_ctrl.borrow() {
+                let _ = write_control_msg(&mut ctrl_tls, &ControlMsg::TransferCancelled { transfer_id }).await;
+                break Err(anyhow!("Transfer cancelled by user"));
+            }
+            tokio::select! {
+                _ = cancel_rx_for_ctrl.changed() => {
+                    if *cancel_rx_for_ctrl.borrow() {
+                        let _ = write_control_msg(&mut ctrl_tls, &ControlMsg::TransferCancelled { transfer_id }).await;
+                        break Err(anyhow!("Transfer cancelled by user"));
+                    }
+                }
+                _ = ping_iv.tick() => {
+                    let ts = ping_epoch.elapsed().as_micros() as u64;
+                    if let Err(e) = write_control_msg(&mut ctrl_tls, &ControlMsg::Ping(ts)).await {
+                        break Err(e);
+                    }
+                }
+                Some(out_msg) = ctrl_out_rx.recv() => {
+                    if let Err(e) = write_control_msg(&mut ctrl_tls, &out_msg).await {
+                        break Err(e);
+                    }
+                }
+                msg_res = reader.next_msg(&mut ctrl_tls) => {
+                    match msg_res {
+                        Ok(ControlMsg::Pong(sent_us)) => {
+                            let now_us = ping_epoch.elapsed().as_micros() as u64;
+                            pacer_for_pong.record_rtt(Duration::from_micros(now_us.saturating_sub(sent_us)));
                         }
+                        Ok(ControlMsg::TransferComplete { .. }) => break Ok(()),
+                        Ok(ControlMsg::TransferCancelled { .. }) => {
+                            let _ = cancel_tx_for_ctrl.send(true);
+                            break Err(anyhow!("Transfer cancelled by peer"));
+                        }
+                        Ok(ControlMsg::TransferFailed { reason, .. }) => {
+                            let _ = cancel_tx_for_ctrl.send(true);
+                            break Err(anyhow!("receiver failed: {reason}"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => break Err(e),
                     }
                 }
             }
-        });
-    }
-
-    // Spawn control reader (RTT pong + completion)
-    let transfer_done_tx = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<Result<()>>>));
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    *transfer_done_tx.lock().await = Some(done_tx);
-
-    let pacer_for_pong = pacer.clone();
-    let expected_files = prepared.len();
-    let mut ctrl_reader_task = tokio::spawn(async move {
-        let mut committed = 0usize;
-        let result = loop {
-            match read_control_msg(&mut ctrl_read).await {
-                Ok(ControlMsg::Pong(sent_us)) => {
-                    let now_us = ping_epoch.elapsed().as_micros() as u64;
-                    let rtt = Duration::from_micros(now_us.saturating_sub(sent_us));
-                    pacer_for_pong.record_rtt(rtt);
-                }
-                Ok(ControlMsg::FileCommitted { .. }) => {
-                    committed += 1;
-                    if committed >= expected_files {}
-                }
-                Ok(ControlMsg::TransferComplete { .. }) => break Ok(()),
-                Ok(ControlMsg::TransferFailed { reason, .. }) => {
-                    break Err(anyhow!("receiver failed: {reason}"));
-                }
-                Err(e) => break Err(e),
-                _ => {}
-            }
         };
-        if let Some(tx) = transfer_done_tx.lock().await.take() {
-            let _ = tx.send(result);
-        }
+        let _ = ctrl_tls.shutdown().await;
+        let _ = done_tx.send(result);
     });
 
     // Compute full-file BLAKE3 hashes in parallel while data streams run
@@ -305,21 +335,21 @@ pub async fn send_transfer(
     };
 
     struct CleanupGuard {
-        ping_stop: Arc<tokio::sync::Notify>,
+        cancel_tx: watch::Sender<bool>,
         hash_abort: tokio::task::AbortHandle,
         ctrl_abort: tokio::task::AbortHandle,
     }
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            self.ping_stop.notify_waiters();
+            let _ = self.cancel_tx.send(true);
             self.hash_abort.abort();
             self.ctrl_abort.abort();
         }
     }
     let _cleanup = CleanupGuard {
-        ping_stop: ping_stop.clone(),
+        cancel_tx: local_cancel_tx.clone(),
         hash_abort: full_hashes_fut.abort_handle(),
-        ctrl_abort: ctrl_reader_task.abort_handle(),
+        ctrl_abort: ctrl_task.abort_handle(),
     };
 
     let shared_queue = Arc::new(Mutex::new(queue));
@@ -338,8 +368,12 @@ pub async fn send_transfer(
         let pacer = pacer.clone();
         let bytes_sent = bytes_sent.clone();
         let reporter = reporter.clone();
+        let mut cancel_rx = local_cancel_rx.clone();
 
         workers.push(tokio::spawn(async move {
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("Transfer cancelled"));
+            }
             let (mut tls, _) = connect_tls(
                 peer_addr,
                 client_cfg,
@@ -357,6 +391,9 @@ pub async fn send_transfer(
 
             let mut chunk_buf = vec![0u8; CHUNK_SIZE];
             loop {
+                if *cancel_rx.borrow() {
+                    return Err(anyhow!("Transfer cancelled"));
+                }
                 let job = {
                     let mut q = queue.lock().await;
                     q.pop_front()
@@ -387,9 +424,19 @@ pub async fn send_transfer(
 
                 let mut sent_slice = 0usize;
                 while sent_slice < len {
+                    if *cancel_rx.borrow() {
+                        return Err(anyhow!("Transfer cancelled"));
+                    }
                     let slice_end = (sent_slice + IO_SLICE_SIZE).min(len);
                     let slice_len = slice_end - sent_slice;
-                    pacer.acquire(slice_len).await;
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                return Err(anyhow!("Transfer cancelled"));
+                            }
+                        }
+                        _ = pacer.acquire(slice_len) => {}
+                    }
                     tls.write_all(&chunk_buf[sent_slice..slice_end]).await?;
                     pacer.record_observed_bytes(slice_len as u64);
                     sent_slice = slice_end;
@@ -413,33 +460,37 @@ pub async fn send_transfer(
     }
 
     for w in workers {
-        w.await??;
+        tokio::select! {
+            _ = local_cancel_rx.changed() => {
+                if *local_cancel_rx.borrow() {
+                    let _ = (&mut ctrl_task).await;
+                    return Err(anyhow!("Transfer cancelled"));
+                }
+            }
+            res = w => {
+                res??;
+            }
+        }
     }
     tracing::info!("sender: all data workers joined");
 
     let full_hashes = (&mut full_hashes_fut).await??;
     tracing::info!("sender: full hashes computed, sending FileTrailer(s)");
-    {
-        let mut w = ctrl_write.lock().await;
-        for (file_id, full_blake3) in full_hashes {
-            write_control_msg(
-                &mut *w,
-                &ControlMsg::FileTrailer {
-                    transfer_id,
-                    file_id,
-                    full_blake3,
-                },
-            )
-            .await?;
-        }
+    for (file_id, full_blake3) in full_hashes {
+        ctrl_out_tx
+            .send(ControlMsg::FileTrailer {
+                transfer_id,
+                file_id,
+                full_blake3,
+            })
+            .map_err(|_| anyhow!("control channel closed"))?;
     }
     tracing::info!("sender: waiting for TransferComplete");
 
     let final_res = done_rx
         .await
         .map_err(|_| anyhow!("control channel dropped before TransferComplete"))?;
-    let _ = (&mut ctrl_reader_task).await;
-    ping_stop.notify_waiters();
+    let _ = (&mut ctrl_task).await;
     final_res?;
     tracing::info!("sender: TransferComplete received");
 

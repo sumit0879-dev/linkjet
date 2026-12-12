@@ -92,6 +92,9 @@ pub enum ControlMsg {
     TransferComplete {
         transfer_id: [u8; 16],
     },
+    TransferCancelled {
+        transfer_id: [u8; 16],
+    },
     TransferFailed {
         transfer_id: [u8; 16],
         reason: String,

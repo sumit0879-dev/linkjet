@@ -77,6 +77,69 @@ pub async fn read_control_msg<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Co
     Ok(decode_control_frame(&payload)?)
 }
 
+/// Cancel-safe frame reader for `tokio::select!` loops owning a TLS stream directly.
+pub struct ControlFrameReader {
+    hdr: [u8; 4],
+    hdr_pos: usize,
+    payload: Vec<u8>,
+    pay_pos: usize,
+}
+
+impl Default for ControlFrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlFrameReader {
+    pub fn new() -> Self {
+        Self {
+            hdr: [0u8; 4],
+            hdr_pos: 0,
+            payload: Vec::new(),
+            pay_pos: 0,
+        }
+    }
+
+    pub async fn next_msg<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<ControlMsg> {
+        loop {
+            if self.hdr_pos < 4 {
+                let n = reader.read(&mut self.hdr[self.hdr_pos..]).await?;
+                if n == 0 {
+                    return Err(anyhow!("control stream EOF"));
+                }
+                self.hdr_pos += n;
+                if self.hdr_pos == 4 {
+                    let len = u32::from_be_bytes(self.hdr) as usize;
+                    if len > MAX_CONTROL_FRAME {
+                        return Err(anyhow!("control frame too large: {len}"));
+                    }
+                    self.payload = vec![0u8; len];
+                    self.pay_pos = 0;
+                    if len == 0 {
+                        let msg = decode_control_frame(&[])?;
+                        self.hdr_pos = 0;
+                        return Ok(msg);
+                    }
+                }
+            } else {
+                let n = reader.read(&mut self.payload[self.pay_pos..]).await?;
+                if n == 0 {
+                    return Err(anyhow!("control stream EOF mid-frame"));
+                }
+                self.pay_pos += n;
+                if self.pay_pos == self.payload.len() {
+                    let msg = decode_control_frame(&self.payload)?;
+                    self.hdr_pos = 0;
+                    self.pay_pos = 0;
+                    self.payload.clear();
+                    return Ok(msg);
+                }
+            }
+        }
+    }
+}
+
 pub fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
     #[cfg(unix)]
     {

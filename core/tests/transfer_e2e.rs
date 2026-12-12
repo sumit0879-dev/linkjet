@@ -3,7 +3,7 @@ use linkjet_core::crypto::{build_tls_configs, DeviceIdentity};
 use linkjet_core::net_utils::DefaultNetworkHooks;
 use linkjet_core::storage::NativeStorageCommitter;
 use linkjet_core::transfer::receiver::{ReceiverCallbacks, TransferServer};
-use linkjet_core::transfer::sender::{send_transfer, SendSource};
+use linkjet_core::transfer::sender::{send_transfer, send_transfer_with_cancel, SendSource};
 use linkjet_protocol::discovery::Platform;
 use linkjet_protocol::transfer::RejectReason;
 use std::fs;
@@ -28,6 +28,9 @@ impl ReceiverCallbacks for TestCallbacks {
         self.committed.lock().unwrap().push(final_path);
     }
     fn on_transfer_complete(&self, _transfer_id: [u8; 16]) {
+        self.done.notify_waiters();
+    }
+    fn on_transfer_cancelled(&self, _transfer_id: [u8; 16]) {
         self.done.notify_waiters();
     }
 }
@@ -311,4 +314,77 @@ fn collect_send_sources_handles_empty_folder_without_panicking() {
     fs::create_dir_all(&empty_sub).unwrap();
     let sources = linkjet_core::transfer::sender::collect_send_sources(&[empty_sub]).unwrap();
     assert!(sources.is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_active_transfer_aborts_cleanly_and_removes_staging() {
+    use linkjet_protocol::constants::CHUNK_SIZE;
+
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let id_a = DeviceIdentity::load_or_create(dir_a.path()).unwrap();
+    let id_b = DeviceIdentity::load_or_create(dir_b.path()).unwrap();
+
+    let cfg_store_b = ConfigStore::new(dir_b.path().to_path_buf());
+    let mut cfg_b = cfg_store_b.load_or_init("Phone", Platform::Android).unwrap();
+    let save_b = dir_b.path().join("Downloads");
+    fs::create_dir_all(&save_b).unwrap();
+    cfg_b.save_dir = Some(save_b.clone());
+    cfg_b.trusted_peer = Some(TrustedPeer {
+        device_id: Uuid::new_v4(),
+        device_name: "Laptop".to_string(),
+        platform: Platform::Windows,
+        cert_fingerprint: id_a.fingerprint,
+    });
+    cfg_store_b.save(&cfg_b).unwrap();
+
+    let tls_a = build_tls_configs(&id_a).unwrap();
+    let tls_b = build_tls_configs(&id_b).unwrap();
+    let hooks = Arc::new(DefaultNetworkHooks);
+    let staging = dir_b.path().join("staging");
+    let committer_b: Arc<dyn linkjet_core::storage::StorageCommitter> =
+        Arc::new(NativeStorageCommitter::new(save_b.clone(), staging.clone()));
+    let cb = Arc::new(TestCallbacks {
+        committed: Mutex::new(Vec::new()),
+        done: Notify::new(),
+    });
+
+    let server_b = TransferServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        id_b.clone(),
+        tls_b.server,
+        Arc::new(Mutex::new(cfg_b)),
+        cfg_store_b,
+        committer_b,
+        hooks.clone(),
+        cb,
+    )
+    .await
+    .unwrap();
+
+    let src_file = dir_a.path().join("huge.bin");
+    let data = vec![0x42u8; 4 * CHUNK_SIZE];
+    fs::write(&src_file, &data).unwrap();
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+    drop(cancel_tx);
+
+    let err = send_transfer_with_cancel(
+        server_b.local_addr(),
+        id_b.fingerprint,
+        tls_a.client,
+        hooks,
+        vec![SendSource::FilePath {
+            abs_path: src_file,
+            rel_path: PathBuf::from("huge.bin"),
+        }],
+        None,
+        Some(cancel_rx),
+    )
+    .await
+    .expect_err("cancelled transfer must return error");
+
+    assert!(err.to_string().to_lowercase().contains("cancel"));
+    assert!(!save_b.join("huge.bin").exists());
+    server_b.shutdown_and_wait().await;
 }

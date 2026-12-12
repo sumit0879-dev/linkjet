@@ -75,6 +75,7 @@ pub enum FfiEngineEvent {
     TransferProgress { transfer_id: String, bytes_done: u64, total_bytes: u64, speed_bps: f64, outgoing: bool },
     FileCommitted { file_name: String, final_path: String, outgoing: bool },
     TransferCompleted { transfer_id: String, outgoing: bool },
+    TransferCancelled { transfer_id: String, outgoing: bool },
     TransferError { message: String },
 }
 
@@ -214,6 +215,13 @@ impl CoreEventSink for ListenerAdapter {
                 transfer_id,
                 outgoing,
             } => FfiEngineEvent::TransferCompleted {
+                transfer_id,
+                outgoing,
+            },
+            CoreEvent::TransferCancelled {
+                transfer_id,
+                outgoing,
+            } => FfiEngineEvent::TransferCancelled {
                 transfer_id,
                 outgoing,
             },
@@ -375,6 +383,10 @@ impl LinkJetEngineHandle {
         let bufs = paths.into_iter().map(PathBuf::from).collect();
         self.engine.send_paths(bufs)?;
         Ok(())
+    }
+
+    pub fn cancel_transfer(&self) -> bool {
+        self.engine.cancel_active_transfer()
     }
 
     pub fn send_fd_items(&self, items: Vec<FfiSendFdItem>) -> std::result::Result<(), EngineFfiError> {

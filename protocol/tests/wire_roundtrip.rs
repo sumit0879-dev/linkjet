@@ -76,6 +76,9 @@ fn control_frames_roundtrip() {
             transfer_id: [9u8; 16],
             reason: RejectReason::DestinationNotConfigured,
         },
+        ControlMsg::TransferCancelled {
+            transfer_id: [9u8; 16],
+        },
         ControlMsg::Ping(123_456_789),
         ControlMsg::Pong(123_456_789),
     ];

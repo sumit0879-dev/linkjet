@@ -9,7 +9,9 @@ use crate::discovery::{DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, Discover
 use crate::net_utils::NetworkHooks;
 use crate::storage::{NativeStorageCommitter, StorageCommitter};
 use crate::transfer::receiver::{ReceiverCallbacks, TransferServer};
-use crate::transfer::sender::{collect_send_sources, send_transfer, ProgressReporter, SendSource};
+use crate::transfer::sender::{
+    collect_send_sources, send_transfer_with_cancel, ProgressReporter, SendSource,
+};
 use crate::transfer::stream_io::{connect_tls, read_control_msg, write_control_msg};
 use anyhow::{anyhow, Result};
 use linkjet_protocol::constants::{
@@ -26,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -66,6 +68,10 @@ pub enum CoreEvent {
         transfer_id: String,
         outgoing: bool,
     },
+    TransferCancelled {
+        transfer_id: String,
+        outgoing: bool,
+    },
     TransferError(String),
 }
 
@@ -101,6 +107,7 @@ pub struct LinkJetEngine {
     server: Mutex<Option<TransferServer>>,
     pending_pairs: Arc<Mutex<HashMap<Uuid, PendingOutgoingPair>>>,
     send_tx: mpsc::UnboundedSender<OutgoingJob>,
+    active_outgoing_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
 
 impl LinkJetEngine {
@@ -147,6 +154,7 @@ impl LinkJetEngine {
             server: Mutex::new(None),
             pending_pairs: Arc::new(Mutex::new(HashMap::new())),
             send_tx,
+            active_outgoing_cancel: Arc::new(Mutex::new(None)),
         });
 
         // FIFO sequential send worker
@@ -424,6 +432,30 @@ impl LinkJetEngine {
             .map_err(|_| anyhow!("send queue closed"))
     }
 
+    pub fn cancel_active_transfer(&self) -> bool {
+        let mut any = false;
+        if let Some(ref tx) = *self.active_outgoing_cancel.lock().unwrap() {
+            let _ = tx.send(true);
+            any = true;
+        }
+        let active_map = self
+            .server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.active_transfers_handle());
+        if let Some(at) = active_map {
+            if !tokio::runtime::Handle::try_current().is_ok() {
+                let cancelled_in = self.rt.block_on(async move {
+                    let map = at.lock().await;
+                    TransferServer::cancel_in_map(&map)
+                });
+                any = any || cancelled_in;
+            }
+        }
+        any
+    }
+
     async fn execute_send_job(&self, job: OutgoingJob) -> Result<()> {
         self.trigger_discovery();
         let trusted = self
@@ -485,15 +517,38 @@ impl LinkJetEngine {
         let rep = Arc::new(EngineProgressBridge {
             sink: self.sink.clone(),
         });
-        let tid = send_transfer(
+        self.sink.on_event(CoreEvent::TransferStarted {
+            transfer_id: String::new(),
+            total_bytes,
+            outgoing: true,
+        });
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *self.active_outgoing_cancel.lock().unwrap() = Some(cancel_tx);
+        let send_res = send_transfer_with_cancel(
             peer_addr,
             trusted.cert_fingerprint,
             self.client_tls.clone(),
             self.hooks.clone(),
             sources,
             Some(rep),
+            Some(cancel_rx),
         )
-        .await?;
+        .await;
+        *self.active_outgoing_cancel.lock().unwrap() = None;
+
+        let tid = match send_res {
+            Ok(id) => id,
+            Err(e) => {
+                if e.to_string().to_lowercase().contains("cancel") {
+                    self.sink.on_event(CoreEvent::TransferCancelled {
+                        transfer_id: String::new(),
+                        outgoing: true,
+                    });
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
 
         let tid_hex = hex::encode(tid);
         let now_unix = SystemTime::now()
@@ -568,6 +623,13 @@ impl ReceiverCallbacks for EngineReceiverBridge {
 
     fn on_transfer_complete(&self, transfer_id: [u8; 16]) {
         self.sink.on_event(CoreEvent::TransferCompleted {
+            transfer_id: hex::encode(transfer_id),
+            outgoing: false,
+        });
+    }
+
+    fn on_transfer_cancelled(&self, transfer_id: [u8; 16]) {
+        self.sink.on_event(CoreEvent::TransferCancelled {
             transfer_id: hex::encode(transfer_id),
             outgoing: false,
         });
