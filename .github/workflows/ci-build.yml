@@ -31,10 +31,14 @@ jobs:
         if: failure() && matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001} -MaxEvents 5 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
-          cargo test -p linkjet-windows -- --test-threads=1 --nocapture
-          cargo test -p linkjet-windows -- --nocapture updater::tests::semver_comparison_works
-          cargo test -p linkjet-windows -- --nocapture ipc::tests::batcher_merges_rapid_explorer_selections_into_one_batch
+          $testExe = Get-ChildItem -Path target\debug -Recurse -Filter "linkjet-*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -like "*\out" } | Select-Object -First 1 -ExpandProperty FullName
+          $cdb = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Recurse -Filter "cdb.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
+          Write-Host "testExe=$testExe cdb=$cdb"
+          if ($cdb -and $testExe) {
+            & $cdb -g -G -lines -c "g; r; kb 30; ~* kb 10; lm; q" $testExe --nocapture
+          }
+          Write-Host "=== Testing release mode ==="
+          cargo test -p linkjet-windows --release -- --nocapture
 
   build-windows:
     name: Build Windows GUI Exe
