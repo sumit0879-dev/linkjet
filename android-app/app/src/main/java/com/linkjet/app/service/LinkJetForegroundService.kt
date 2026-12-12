@@ -137,6 +137,20 @@ class LinkJetForegroundService : Service() {
                         )
                     }
 
+                    is FfiEngineEvent.TransferCancelled -> postAlertNotification(
+                        NOTIF_ALERT_ID,
+                        "LinkJet Transfer Cancelled",
+                        "Transfer was cancelled.",
+                        highPriority = false
+                    )
+
+                    is FfiEngineEvent.TransferError -> postAlertNotification(
+                        NOTIF_ALERT_ID,
+                        "LinkJet Transfer Error",
+                        event.message,
+                        highPriority = true
+                    )
+
                     else -> {}
                 }
             }

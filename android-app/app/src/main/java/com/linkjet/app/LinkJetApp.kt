@@ -212,6 +212,20 @@ class LinkJetApp : Application() {
                 }
             }
 
+            is FfiEngineEvent.TransferStarted -> {
+                _uiState.update {
+                    it.copy(
+                        activeTransfer = ActiveTransferUi(
+                            transferId = event.transferId,
+                            bytesDone = 0L,
+                            totalBytes = event.totalBytes.toLong(),
+                            speedMbps = 0.0,
+                            outgoing = event.outgoing
+                        )
+                    )
+                }
+            }
+
             is FfiEngineEvent.TransferProgress -> {
                 _uiState.update {
                     it.copy(
@@ -235,6 +249,16 @@ class LinkJetApp : Application() {
                     it.copy(
                         activeTransfer = null,
                         statusBanner = if (event.outgoing) "Sent successfully" else "Received successfully"
+                    )
+                }
+                refreshStateFromEngine()
+            }
+
+            is FfiEngineEvent.TransferCancelled -> {
+                _uiState.update {
+                    it.copy(
+                        activeTransfer = null,
+                        statusBanner = "Transfer cancelled."
                     )
                 }
                 refreshStateFromEngine()

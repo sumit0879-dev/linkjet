@@ -170,6 +170,52 @@ class AndroidStorageBridge(private val context: Context) {
         }
     }
 
+    fun openOutgoingFolderTree(treeUri: Uri): List<FfiSendFdItem> {
+        val rootDoc = DocumentFile.fromTreeUri(context, treeUri)
+            ?: throw IllegalStateException("Cannot access selected folder")
+        val rootName = sanitizeSegment(rootDoc.name ?: "Folder")
+        val opened = mutableListOf<Triple<ParcelFileDescriptor, String, Long>>()
+        try {
+            collectDocFiles(rootDoc, rootName, opened)
+            return opened.map { (pfd, relPath, size) ->
+                FfiSendFdItem(
+                    rawFd = pfd.detachFd(),
+                    relPath = relPath,
+                    size = size.toULong()
+                )
+            }
+        } catch (t: Throwable) {
+            for ((pfd, _, _) in opened) {
+                try {
+                    pfd.close()
+                } catch (_: Throwable) {
+                }
+            }
+            throw t
+        }
+    }
+
+    private fun collectDocFiles(
+        dir: DocumentFile,
+        relPrefix: String,
+        out: MutableList<Triple<ParcelFileDescriptor, String, Long>>
+    ) {
+        for (child in dir.listFiles()) {
+            val seg = sanitizeSegment(child.name ?: continue)
+            val childRel = "$relPrefix/$seg"
+            if (child.isDirectory) {
+                collectDocFiles(child, childRel, out)
+            } else if (child.isFile) {
+                val pfd = context.contentResolver.openFileDescriptor(child.uri, "r") ?: continue
+                val statSize = pfd.statSize
+                val len = if (statSize >= 0) statSize else child.length()
+                out.add(Triple(pfd, childRel, len.coerceAtLeast(0L)))
+            }
+        }
+    }
+
+    private fun sanitizeSegment(raw: String): String = sanitizeFilename(raw)
+
     private fun queryNameAndSize(uri: Uri): Pair<String, Long?> {
         var name: String? = null
         var size: Long? = null
