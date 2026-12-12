@@ -8,7 +8,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, watch, Notify};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -45,7 +46,8 @@ pub struct DiscoveryService {
     peers: Arc<RwLock<HashMap<Uuid, DiscoveredPeer>>>,
     events_tx: broadcast::Sender<DiscoveryEvent>,
     probe_notify: Arc<Notify>,
-    shutdown_notify: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl DiscoveryService {
@@ -69,7 +71,8 @@ impl DiscoveryService {
             Arc::new(RwLock::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel(64);
         let probe_notify = Arc::new(Notify::new());
-        let shutdown_notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut tasks = Vec::with_capacity(2);
 
         // Receiver task
         {
@@ -77,13 +80,18 @@ impl DiscoveryService {
             let cfg = cfg.clone();
             let peers = peers.clone();
             let events_tx = events_tx.clone();
-            let shutdown = shutdown_notify.clone();
+            let mut shutdown = shutdown_rx.clone();
 
-            tokio::spawn(async move {
+            tasks.push(tokio::spawn(async move {
                 let mut buf = vec![0u8; MAX_DISCOVERY_PACKET];
                 loop {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     tokio::select! {
-                        _ = shutdown.notified() => break,
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() { break; }
+                        },
                         res = udp.recv_from(&mut buf) => {
                             let Ok((len, src)) = res else { continue; };
                             let Ok(beacon) = decode_beacon(&buf[..len]) else { continue; };
@@ -101,10 +109,22 @@ impl DiscoveryService {
                                 last_seen: Instant::now(),
                             };
 
-                            if let Ok(mut map) = peers.write() {
+                            let changed = if let Ok(mut map) = peers.write() {
+                                let prev = map.get(&peer.device_id);
+                                let is_new_or_changed = prev.map(|old| {
+                                    old.ip != peer.ip
+                                        || old.tcp_port != peer.tcp_port
+                                        || old.device_name != peer.device_name
+                                        || old.cert_fingerprint != peer.cert_fingerprint
+                                }).unwrap_or(true);
                                 map.insert(peer.device_id, peer.clone());
+                                is_new_or_changed
+                            } else {
+                                true
+                            };
+                            if changed {
+                                let _ = events_tx.send(DiscoveryEvent::PeerSeen(peer));
                             }
-                            let _ = events_tx.send(DiscoveryEvent::PeerSeen(peer));
 
                             if beacon.reply_requested {
                                 let reply = DiscoveryBeacon {
@@ -123,7 +143,7 @@ impl DiscoveryService {
                         }
                     }
                 }
-            });
+            }));
         }
 
         // Prober + expiry task
@@ -134,14 +154,25 @@ impl DiscoveryService {
             let peers = peers.clone();
             let events_tx = events_tx.clone();
             let probe_notify = probe_notify.clone();
-            let shutdown = shutdown_notify.clone();
+            let mut shutdown = shutdown_rx;
 
-            tokio::spawn(async move {
+            tasks.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(cfg.probe_interval);
                 loop {
+                    if *shutdown.borrow() {
+                        break;
+                    }
                     tokio::select! {
-                        _ = shutdown.notified() => break,
-                        _ = probe_notify.notified() => {},
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() { break; }
+                        },
+                        _ = probe_notify.notified() => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::io::AsRawFd;
+                                let _ = hooks.bind_socket_fd(udp.as_raw_fd());
+                            }
+                        },
                         _ = ticker.tick() => {},
                     }
 
@@ -184,7 +215,7 @@ impl DiscoveryService {
                         let _ = events_tx.send(DiscoveryEvent::PeerLost(id));
                     }
                 }
-            });
+            }));
         }
 
         probe_notify.notify_one();
@@ -194,7 +225,8 @@ impl DiscoveryService {
             peers,
             events_tx,
             probe_notify,
-            shutdown_notify,
+            shutdown_tx,
+            tasks,
         })
     }
 
@@ -218,6 +250,17 @@ impl DiscoveryService {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_notify.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
+        for t in &self.tasks {
+            t.abort();
+        }
+    }
+
+    pub async fn shutdown_and_wait(self) {
+        let _ = self.shutdown_tx.send(true);
+        for t in self.tasks {
+            t.abort();
+            let _ = t.await;
+        }
     }
 }

@@ -16,6 +16,7 @@ fn sanitize_rel_path_blocks_traversal_and_reserved_names() {
     assert!(sanitize_rel_path("/etc/passwd").is_err());
     assert!(sanitize_rel_path(r"C:\Windows\win.ini").is_err());
     assert!(sanitize_rel_path("CON").is_err());
+    assert!(sanitize_rel_path("CON .txt").is_err());
     assert!(sanitize_rel_path("sub/nul.txt").is_err());
     assert!(sanitize_rel_path("COM1").is_err());
     assert!(sanitize_rel_path("").is_err());
@@ -91,12 +92,14 @@ fn pacer_backs_off_on_rtt_inflation_and_recovers() {
     pacer.record_rtt(Duration::from_millis(2));
     pacer.record_rtt(Duration::from_millis(2));
 
-    // Inflated RTT > +15ms above 2ms baseline triggers multiplicative backoff
-    pacer.record_rtt(Duration::from_millis(30));
+    // Inflated RTT > +15ms above 2ms baseline reduces both headroom and capacity below 50 MB/s on sustained spikes
+    for _ in 0..8 {
+        pacer.record_rtt(Duration::from_millis(30));
+    }
     let backed_off = pacer.current_target_bps();
     assert!(
-        backed_off < initial,
-        "expected backoff ({backed_off}) < initial ({initial})"
+        backed_off < initial * 0.50,
+        "expected sustained backoff ({backed_off}) < 50% of initial ({initial})"
     );
 
     // Normal RTT gradually recovers headroom

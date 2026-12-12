@@ -76,8 +76,13 @@ class AndroidStorageBridge(private val context: Context) {
         val targetDoc = currentDir.createFile(mime, uniqueName) ?: return null
 
         try {
-            FileInputStream(stagedFile).use { input ->
-                context.contentResolver.openOutputStream(targetDoc.uri)?.use { output ->
+            val outStream = context.contentResolver.openOutputStream(targetDoc.uri)
+            if (outStream == null) {
+                targetDoc.delete()
+                return null
+            }
+            outStream.use { output ->
+                FileInputStream(stagedFile).use { input ->
                     val buf = ByteArray(262_144)
                     while (true) {
                         val read = input.read(buf)
@@ -85,7 +90,7 @@ class AndroidStorageBridge(private val context: Context) {
                         output.write(buf, 0, read)
                     }
                     output.flush()
-                } ?: return null
+                }
             }
             stagedFile.delete()
         } catch (_: Throwable) {
@@ -112,42 +117,57 @@ class AndroidStorageBridge(private val context: Context) {
     }
 
     fun openOutgoingFdItems(uris: List<Uri>): List<FfiSendFdItem> {
-        val result = mutableListOf<FfiSendFdItem>()
-        for (uri in uris) {
-            val (name, queriedSize) = queryNameAndSize(uri)
-            val safeName = sanitizeFilename(name)
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-            if (pfd != null) {
-                val statSize = pfd.statSize
-                if (statSize >= 0 || (queriedSize != null && queriedSize >= 0)) {
-                    val finalSize = if (statSize >= 0) statSize else queriedSize!!
-                    val rawFd = pfd.detachFd()
-                    result.add(
-                        FfiSendFdItem(
-                            rawFd = rawFd,
-                            relPath = safeName,
-                            size = finalSize.toULong()
-                        )
-                    )
-                    continue
+        val opened = mutableListOf<Triple<ParcelFileDescriptor, String, Long>>()
+        try {
+            for (uri in uris) {
+                val (name, queriedSize) = queryNameAndSize(uri)
+                val safeName = sanitizeFilename(name)
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                if (pfd != null) {
+                    val statSize = pfd.statSize
+                    if (statSize >= 0 || (queriedSize != null && queriedSize >= 0)) {
+                        val finalSize = if (statSize >= 0) statSize else queriedSize!!
+                        opened.add(Triple(pfd, safeName, finalSize))
+                        continue
+                    }
+                    pfd.close()
                 }
-                pfd.close()
+
+                // Fallback for virtual streams without seekable FD size: spool into temp cache FD
+                val tmp = File(context.cacheDir, "send_${System.nanoTime()}_$safeName")
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            input.copyTo(output, 262_144)
+                        }
+                    } ?: throw IllegalStateException("Unable to read URI $uri")
+                    val tmpPfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val len = tmp.length()
+                    tmp.delete()
+                    opened.add(Triple(tmpPfd, safeName, len))
+                } catch (t: Throwable) {
+                    tmp.delete()
+                    throw t
+                }
             }
 
-            // Fallback for virtual streams without seekable FD size: spool into temp cache FD
-            val tmp = File(context.cacheDir, "send_${System.nanoTime()}_$safeName")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmp).use { output ->
-                    input.copyTo(output, 262_144)
+            // Detach ownership only after ALL URIs opened cleanly so no FDs leak on error.
+            return opened.map { (pfd, relName, len) ->
+                FfiSendFdItem(
+                    rawFd = pfd.detachFd(),
+                    relPath = relName,
+                    size = len.toULong()
+                )
+            }
+        } catch (t: Throwable) {
+            for ((pfd, _, _) in opened) {
+                try {
+                    pfd.close()
+                } catch (_: Throwable) {
                 }
             }
-            val tmpPfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
-            val rawFd = tmpPfd.detachFd()
-            val len = tmp.length()
-            tmp.delete()
-            result.add(FfiSendFdItem(rawFd = rawFd, relPath = safeName, size = len.toULong()))
+            throw t
         }
-        return result
     }
 
     private fun queryNameAndSize(uri: Uri): Pair<String, Long?> {
@@ -171,7 +191,18 @@ class AndroidStorageBridge(private val context: Context) {
     }
 
     private fun sanitizeFilename(raw: String): String {
-        return raw.replace('/', '_').replace('\\', '_').ifBlank { "file.bin" }
+        val cleaned = raw.replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_").trim()
+        val base = cleaned.substringBefore('.').trimEnd(' ', '.').uppercase()
+        val reserved = setOf(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        )
+        return when {
+            cleaned.isBlank() || cleaned == "." || cleaned == ".." -> "file.bin"
+            base in reserved -> "_$cleaned"
+            else -> cleaned
+        }
     }
 
     companion object {

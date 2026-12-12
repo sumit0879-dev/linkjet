@@ -254,7 +254,7 @@ pub async fn send_transfer(
 
     let pacer_for_pong = pacer.clone();
     let expected_files = prepared.len();
-    tokio::spawn(async move {
+    let mut ctrl_reader_task = tokio::spawn(async move {
         let mut committed = 0usize;
         let result = loop {
             match read_control_msg(&mut ctrl_read).await {
@@ -265,9 +265,7 @@ pub async fn send_transfer(
                 }
                 Ok(ControlMsg::FileCommitted { .. }) => {
                     committed += 1;
-                    if committed >= expected_files {
-                        // Wait optionally or break on TransferComplete
-                    }
+                    if committed >= expected_files {}
                 }
                 Ok(ControlMsg::TransferComplete { .. }) => break Ok(()),
                 Ok(ControlMsg::TransferFailed { reason, .. }) => {
@@ -283,7 +281,7 @@ pub async fn send_transfer(
     });
 
     // Compute full-file BLAKE3 hashes in parallel while data streams run
-    let full_hashes_fut = {
+    let mut full_hashes_fut = {
         let files: Vec<(u32, Arc<File>, u64)> = prepared
             .iter()
             .map(|p| (p.meta.file_id, p.file.clone(), p.meta.size))
@@ -304,6 +302,24 @@ pub async fn send_transfer(
             }
             Ok(hashes)
         })
+    };
+
+    struct CleanupGuard {
+        ping_stop: Arc<tokio::sync::Notify>,
+        hash_abort: tokio::task::AbortHandle,
+        ctrl_abort: tokio::task::AbortHandle,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            self.ping_stop.notify_waiters();
+            self.hash_abort.abort();
+            self.ctrl_abort.abort();
+        }
+    }
+    let _cleanup = CleanupGuard {
+        ping_stop: ping_stop.clone(),
+        hash_abort: full_hashes_fut.abort_handle(),
+        ctrl_abort: ctrl_reader_task.abort_handle(),
     };
 
     let shared_queue = Arc::new(Mutex::new(queue));
@@ -401,7 +417,7 @@ pub async fn send_transfer(
     }
     tracing::info!("sender: all data workers joined");
 
-    let full_hashes = full_hashes_fut.await??;
+    let full_hashes = (&mut full_hashes_fut).await??;
     tracing::info!("sender: full hashes computed, sending FileTrailer(s)");
     {
         let mut w = ctrl_write.lock().await;
@@ -422,6 +438,7 @@ pub async fn send_transfer(
     let final_res = done_rx
         .await
         .map_err(|_| anyhow!("control channel dropped before TransferComplete"))?;
+    let _ = (&mut ctrl_reader_task).await;
     ping_stop.notify_waiters();
     final_res?;
     tracing::info!("sender: TransferComplete received");

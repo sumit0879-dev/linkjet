@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 const WINDOWS_RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -9,9 +10,9 @@ const WINDOWS_RESERVED: &[&str] = &[
 ];
 
 fn is_windows_reserved(segment: &str) -> bool {
-    let trimmed = segment.trim_end_matches(['.', ' ']);
-    let base = trimmed.split('.').next().unwrap_or("");
-    let upper = base.to_ascii_uppercase();
+    let base = segment.split('.').next().unwrap_or("");
+    let trimmed = base.trim_end_matches(['.', ' ']);
+    let upper = trimmed.to_ascii_uppercase();
     WINDOWS_RESERVED.contains(&upper.as_str())
 }
 
@@ -93,50 +94,53 @@ pub fn compute_quick_hash(path: &Path, size: u64) -> Result<[u8; 32]> {
 pub trait StorageCommitter: Send + Sync {
     fn is_configured(&self) -> bool;
     fn staging_dir(&self) -> PathBuf;
+    fn update_save_dir(&self, _save_dir: Option<PathBuf>) {}
     fn commit_file(&self, staged_part: &Path, rel_path: &Path, use_subfolder: bool) -> Result<String>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct NativeStorageCommitter {
-    save_dir: Option<PathBuf>,
+    save_dir: Mutex<Option<PathBuf>>,
     staging_dir: PathBuf,
 }
 
 impl NativeStorageCommitter {
     pub fn new(save_dir: PathBuf, staging_dir: PathBuf) -> Self {
         Self {
-            save_dir: Some(save_dir),
+            save_dir: Mutex::new(Some(save_dir)),
             staging_dir,
         }
     }
 
     pub fn with_optional(save_dir: Option<PathBuf>, staging_dir: PathBuf) -> Self {
         Self {
-            save_dir,
+            save_dir: Mutex::new(save_dir),
             staging_dir,
         }
-    }
-
-    pub fn update_save_dir(&mut self, save_dir: Option<PathBuf>) {
-        self.save_dir = save_dir;
     }
 }
 
 impl StorageCommitter for NativeStorageCommitter {
     fn is_configured(&self) -> bool {
-        self.save_dir.is_some()
+        self.save_dir.lock().unwrap().is_some()
     }
 
     fn staging_dir(&self) -> PathBuf {
         self.staging_dir.clone()
     }
 
+    fn update_save_dir(&self, save_dir: Option<PathBuf>) {
+        *self.save_dir.lock().unwrap() = save_dir;
+    }
+
     fn commit_file(&self, staged_part: &Path, rel_path: &Path, use_subfolder: bool) -> Result<String> {
         let root = self
             .save_dir
-            .as_ref()
+            .lock()
+            .unwrap()
+            .clone()
             .ok_or_else(|| anyhow!("destination folder not configured"))?;
-        let base = resolve_destination_base(root, use_subfolder);
+        let base = resolve_destination_base(&root, use_subfolder);
         let raw_target = base.join(rel_path);
         if let Some(parent) = raw_target.parent() {
             fs::create_dir_all(parent)?;

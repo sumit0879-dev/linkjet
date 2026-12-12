@@ -46,7 +46,10 @@ pub async fn connect_tls(
         .1
         .peer_certificates()
         .ok_or_else(|| anyhow!("peer presented no certificate"))?;
-    let peer_fp = sha256_fingerprint(certs[0].as_ref());
+    let first_cert = certs
+        .first()
+        .ok_or_else(|| anyhow!("peer presented empty certificate chain"))?;
+    let peer_fp = sha256_fingerprint(first_cert.as_ref());
     if let Some(exp) = expected_fp {
         if peer_fp != exp {
             return Err(anyhow!("peer certificate fingerprint mismatch"));

@@ -12,7 +12,9 @@ use crate::transfer::receiver::{ReceiverCallbacks, TransferServer};
 use crate::transfer::sender::{collect_send_sources, send_transfer, ProgressReporter, SendSource};
 use crate::transfer::stream_io::{connect_tls, read_control_msg, write_control_msg};
 use anyhow::{anyhow, Result};
-use linkjet_protocol::constants::{DISCOVERY_UDP_PORT, STREAM_ROLE_CONTROL, TRANSFER_TCP_PORT};
+use linkjet_protocol::constants::{
+    DISCOVERY_UDP_PORT, PAIR_MAX_ATTEMPTS, STREAM_ROLE_CONTROL, TRANSFER_TCP_PORT,
+};
 use linkjet_protocol::discovery::Platform;
 use linkjet_protocol::transfer::ControlMsg;
 use rand::RngCore;
@@ -53,6 +55,7 @@ pub enum CoreEvent {
         bytes_done: u64,
         total_bytes: u64,
         speed_bps: f64,
+        outgoing: bool,
     },
     FileCommitted {
         file_name: String,
@@ -91,7 +94,7 @@ pub struct LinkJetEngine {
     app_cfg: Arc<Mutex<AppConfig>>,
     client_tls: Arc<ClientConfig>,
     server_tls: Arc<rustls::ServerConfig>,
-    committer: Arc<Mutex<Box<dyn StorageCommitter>>>,
+    committer: Arc<dyn StorageCommitter>,
     hooks: Arc<dyn NetworkHooks>,
     sink: Arc<dyn CoreEventSink>,
     discovery: Mutex<Option<DiscoveryService>>,
@@ -106,7 +109,7 @@ impl LinkJetEngine {
         device_name: String,
         platform: Platform,
         hooks: Arc<dyn NetworkHooks>,
-        custom_committer: Option<Box<dyn StorageCommitter>>,
+        custom_committer: Option<Arc<dyn StorageCommitter>>,
         sink: Arc<dyn CoreEventSink>,
     ) -> Result<Arc<Self>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -120,9 +123,9 @@ impl LinkJetEngine {
         let tls = build_tls_configs(&identity)?;
         let staging_dir = data_dir.join("staging");
 
-        let default_committer: Box<dyn StorageCommitter> = match custom_committer {
+        let default_committer: Arc<dyn StorageCommitter> = match custom_committer {
             Some(c) => c,
-            None => Box::new(NativeStorageCommitter::with_optional(
+            None => Arc::new(NativeStorageCommitter::with_optional(
                 app_cfg_val.save_dir.clone(),
                 staging_dir,
             )),
@@ -137,7 +140,7 @@ impl LinkJetEngine {
             app_cfg: Arc::new(Mutex::new(app_cfg_val)),
             client_tls: tls.client,
             server_tls: tls.server,
-            committer: Arc::new(Mutex::new(default_committer)),
+            committer: default_committer,
             hooks,
             sink,
             discovery: Mutex::new(None),
@@ -213,11 +216,24 @@ impl LinkJetEngine {
     }
 
     pub fn stop(&self) {
-        if let Some(d) = self.discovery.lock().unwrap().take() {
-            d.shutdown();
-        }
-        if let Some(s) = self.server.lock().unwrap().take() {
-            s.shutdown();
+        let disc = self.discovery.lock().unwrap().take();
+        let srv = self.server.lock().unwrap().take();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Some(d) = disc {
+                d.shutdown();
+            }
+            if let Some(s) = srv {
+                s.shutdown();
+            }
+        } else {
+            self.rt.block_on(async move {
+                if let Some(d) = disc {
+                    d.shutdown_and_wait().await;
+                }
+                if let Some(s) = srv {
+                    s.shutdown_and_wait().await;
+                }
+            });
         }
     }
 
@@ -233,9 +249,7 @@ impl LinkJetEngine {
             cfg.save_dir = save_dir.clone();
             self.cfg_store.save(&cfg)?;
         }
-        let staging_dir = self.cfg_store.base_dir().join("staging");
-        let mut committer = self.committer.lock().unwrap();
-        *committer = Box::new(NativeStorageCommitter::with_optional(save_dir, staging_dir));
+        self.committer.update_save_dir(save_dir);
         Ok(())
     }
 
@@ -307,61 +321,71 @@ impl LinkJetEngine {
                     other => return Err(anyhow!("unexpected pair reply: {other:?}")),
                 };
 
-                let (pin_tx, pin_rx) = tokio::sync::oneshot::channel();
-                pending_pairs.lock().unwrap().insert(
-                    challenge.session_id,
-                    PendingOutgoingPair {
-                        peer: peer.clone(),
-                        nonce_a,
-                        nonce_b: challenge.nonce_b,
-                        pin_tx,
-                    },
-                );
-                sink.on_event(CoreEvent::PairingPinInputRequired {
-                    session_id: challenge.session_id,
-                    peer_name: peer.device_name.clone(),
-                });
-
-                let pin = tokio::time::timeout(Duration::from_secs(120), pin_rx)
-                    .await
-                    .map_err(|_| anyhow!("pairing PIN entry timed out"))??;
-
-                let proof = compute_pin_proof(
-                    &pin,
-                    &nonce_a,
-                    &challenge.nonce_b,
-                    &identity.fingerprint,
-                    &fp,
-                );
-                write_control_msg(
-                    &mut tls,
-                    &ControlMsg::PairVerify(linkjet_protocol::pairing::PairVerify {
+                let mut accepted = false;
+                for _attempt in 0..PAIR_MAX_ATTEMPTS {
+                    let (pin_tx, pin_rx) = tokio::sync::oneshot::channel();
+                    pending_pairs.lock().unwrap().insert(
+                        challenge.session_id,
+                        PendingOutgoingPair {
+                            peer: peer.clone(),
+                            nonce_a,
+                            nonce_b: challenge.nonce_b,
+                            pin_tx,
+                        },
+                    );
+                    sink.on_event(CoreEvent::PairingPinInputRequired {
                         session_id: challenge.session_id,
-                        hmac_proof: proof,
-                    }),
-                )
-                .await?;
+                        peer_name: peer.device_name.clone(),
+                    });
 
-                match read_control_msg(&mut tls).await? {
-                    ControlMsg::PairResult(r) if r.accepted => {
-                        let trusted = TrustedPeer {
-                            device_id: peer.device_id,
-                            device_name: peer.device_name.clone(),
-                            platform: peer.platform,
-                            cert_fingerprint: fp,
-                        };
-                        if let Ok(mut g) = app_cfg.lock() {
-                            g.trusted_peer = Some(trusted.clone());
-                            let _ = cfg_store.save(&g);
+                    let pin = tokio::time::timeout(Duration::from_secs(120), pin_rx)
+                        .await
+                        .map_err(|_| anyhow!("pairing PIN entry timed out"))??;
+
+                    let proof = compute_pin_proof(
+                        &pin,
+                        &nonce_a,
+                        &challenge.nonce_b,
+                        &identity.fingerprint,
+                        &fp,
+                    );
+                    write_control_msg(
+                        &mut tls,
+                        &ControlMsg::PairVerify(linkjet_protocol::pairing::PairVerify {
+                            session_id: challenge.session_id,
+                            hmac_proof: proof,
+                        }),
+                    )
+                    .await?;
+
+                    match read_control_msg(&mut tls).await? {
+                        ControlMsg::PairResult(r) if r.accepted => {
+                            let trusted = TrustedPeer {
+                                device_id: peer.device_id,
+                                device_name: peer.device_name.clone(),
+                                platform: peer.platform,
+                                cert_fingerprint: fp,
+                            };
+                            if let Ok(mut g) = app_cfg.lock() {
+                                g.trusted_peer = Some(trusted.clone());
+                                let _ = cfg_store.save(&g);
+                            }
+                            sink.on_event(CoreEvent::PairingCompleted(trusted));
+                            accepted = true;
+                            break;
                         }
-                        sink.on_event(CoreEvent::PairingCompleted(trusted));
+                        ControlMsg::PairResult(r) => {
+                            let msg = r.reason.unwrap_or_else(|| "PIN rejected".to_string());
+                            if msg.contains("locked") || msg.contains("Already paired") || msg.contains("mismatch") {
+                                return Err(anyhow!(msg));
+                            }
+                            // Invalid PIN attempt: allow user to retry within PAIR_MAX_ATTEMPTS
+                        }
+                        other => return Err(anyhow!("unexpected pair result: {other:?}")),
                     }
-                    ControlMsg::PairResult(r) => {
-                        return Err(anyhow!(
-                            r.reason.unwrap_or_else(|| "PIN rejected".to_string())
-                        ));
-                    }
-                    other => return Err(anyhow!("unexpected pair result: {other:?}")),
+                }
+                if !accepted {
+                    return Err(anyhow!("PIN verification failed after maximum attempts"));
                 }
                 Ok(())
             }
@@ -431,7 +455,22 @@ impl LinkJetEngine {
             #[cfg(unix)]
             OutgoingJob::Sources(s) => s,
         };
+        if sources.is_empty() {
+            return Err(anyhow!("Selected folder contains no files"));
+        }
         let file_count = sources.len();
+        let mut total_bytes = 0u64;
+        for s in &sources {
+            match s {
+                SendSource::FilePath { abs_path, .. } => {
+                    total_bytes += std::fs::metadata(abs_path).map(|m| m.len()).unwrap_or(0);
+                }
+                #[cfg(unix)]
+                SendSource::RawFd { size, .. } => {
+                    total_bytes += *size;
+                }
+            }
+        }
         let first_name = match &sources[0] {
             SendSource::FilePath { rel_path, .. } => rel_path.to_string_lossy().to_string(),
             #[cfg(unix)]
@@ -468,7 +507,7 @@ impl LinkJetEngine {
                 TransferRecord {
                     id: tid_hex.clone(),
                     file_name: summary_name.clone(),
-                    total_bytes: 0,
+                    total_bytes,
                     outgoing: true,
                     peer_name: trusted.device_name.clone(),
                     timestamp_unix: now_unix,
@@ -515,6 +554,7 @@ impl ReceiverCallbacks for EngineReceiverBridge {
             bytes_done: done,
             total_bytes: total,
             speed_bps: bps,
+            outgoing: false,
         });
     }
 
@@ -545,6 +585,7 @@ impl ProgressReporter for EngineProgressBridge {
             bytes_done: bytes_sent,
             total_bytes,
             speed_bps: bps,
+            outgoing: true,
         });
     }
 }

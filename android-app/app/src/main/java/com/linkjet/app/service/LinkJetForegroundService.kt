@@ -33,18 +33,28 @@ class LinkJetForegroundService : Service() {
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var notificationManager: NotificationManager
 
+    @Volatile
+    private var activeNetwork: Network? = null
+
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            activeNetwork = network
             val lp = connectivityManager.getLinkProperties(network)
             (application as LinkJetApp).updateWifiNetwork(network, extractProbeIps(lp))
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            (application as LinkJetApp).updateWifiNetwork(network, extractProbeIps(linkProperties))
+            if (activeNetwork == null || network == activeNetwork) {
+                activeNetwork = network
+                (application as LinkJetApp).updateWifiNetwork(network, extractProbeIps(linkProperties))
+            }
         }
 
         override fun onLost(network: Network) {
-            (application as LinkJetApp).updateWifiNetwork(null, emptyList())
+            if (network == activeNetwork) {
+                activeNetwork = null
+                (application as LinkJetApp).updateWifiNetwork(null, emptyList())
+            }
         }
     }
 
@@ -87,10 +97,18 @@ class LinkJetForegroundService : Service() {
         connectivityManager.registerNetworkCallback(wifiReq, networkCallback)
 
         val app = application as LinkJetApp
-        try {
-            app.engine.startListening()
-            app.setListeningState(true)
-        } catch (_: Throwable) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                app.engine.startListening()
+                app.setListeningState(true)
+            } catch (t: Throwable) {
+                postAlertNotification(
+                    NOTIF_ALERT_ID,
+                    "LinkJet Listener Error",
+                    t.message ?: "Failed to start listener",
+                    highPriority = true
+                )
+            }
         }
 
         scope.launch {
@@ -140,9 +158,11 @@ class LinkJetForegroundService : Service() {
         } catch (_: Throwable) {
         }
         val app = application as LinkJetApp
-        app.engine.stopListening()
-        app.setListeningState(false)
-        scope.cancel()
+        scope.launch(Dispatchers.IO) {
+            app.engine.stopListening()
+            app.setListeningState(false)
+            scope.cancel()
+        }
         super.onDestroy()
     }
 

@@ -45,10 +45,12 @@ class ShareActivity : Activity() {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(applicationContext, "LinkJet error: ${t.message}", Toast.LENGTH_LONG).show()
                 }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    finish()
+                }
             }
         }
-
-        finish()
     }
 
     private fun extractUris(intent: Intent?): List<Uri> {

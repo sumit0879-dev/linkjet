@@ -61,6 +61,7 @@ impl BandwidthPacer {
         let inflation = rtt.saturating_sub(baseline);
         if inflation > Duration::from_millis(RTT_INFLATION_THRESHOLD_MS) {
             g.headroom = (g.headroom * 0.85).max(PACER_MIN_HEADROOM);
+            g.estimated_capacity_bps = (g.estimated_capacity_bps * 0.90).max(MIN_PACER_BPS);
         } else if inflation <= Duration::from_millis(5) {
             g.headroom = (g.headroom + 0.02).min(PACER_MAX_HEADROOM);
         }

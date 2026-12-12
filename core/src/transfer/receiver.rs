@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, ConfigStore, TransferRecord, TrustedPeer};
-use crate::crypto::{generate_pin, sha256_fingerprint, DeviceIdentity, PairingResponder};
+use crate::crypto::{generate_pin, sha256_fingerprint, DeviceIdentity, GlobalPairingGate};
 use crate::net_utils::{configure_socket, NetworkHooks};
 use crate::storage::{sanitize_rel_path, StorageCommitter};
 use crate::transfer::state::{StagedFileHandle, TransferStateStore};
@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
@@ -62,7 +63,8 @@ struct ActiveIncomingTransfer {
 
 pub struct TransferServer {
     local_addr: SocketAddr,
-    shutdown: Arc<Notify>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Option<JoinHandle<()>>,
 }
 
 impl TransferServer {
@@ -73,7 +75,7 @@ impl TransferServer {
         server_cfg: Arc<ServerConfig>,
         app_cfg: Arc<Mutex<AppConfig>>,
         cfg_store: ConfigStore,
-        committer: Arc<Mutex<Box<dyn StorageCommitter>>>,
+        committer: Arc<dyn StorageCommitter>,
         hooks: Arc<dyn NetworkHooks>,
         callbacks: Arc<dyn ReceiverCallbacks>,
     ) -> Result<Self> {
@@ -94,13 +96,18 @@ impl TransferServer {
         let acceptor = TlsAcceptor::from(server_cfg);
         let active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>> =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-        let shutdown = Arc::new(Notify::new());
+        let pairing_gate = Arc::new(GlobalPairingGate::new());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
-        let shutdown_loop = shutdown.clone();
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 tokio::select! {
-                    _ = shutdown_loop.notified() => break,
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() { break; }
+                    },
                     res = listener.accept() => {
                         let Ok((tcp, _peer_addr)) = res else { continue; };
                         let acceptor = acceptor.clone();
@@ -111,6 +118,7 @@ impl TransferServer {
                         let hooks = hooks.clone();
                         let callbacks = callbacks.clone();
                         let active_transfers = active_transfers.clone();
+                        let pairing_gate = pairing_gate.clone();
 
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(
@@ -123,6 +131,7 @@ impl TransferServer {
                                 hooks,
                                 callbacks,
                                 active_transfers,
+                                pairing_gate,
                             )
                             .await
                             {
@@ -136,7 +145,8 @@ impl TransferServer {
 
         Ok(Self {
             local_addr,
-            shutdown,
+            shutdown_tx,
+            accept_task: Some(accept_task),
         })
     }
 
@@ -145,7 +155,18 @@ impl TransferServer {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown_tx.send(true);
+        if let Some(ref t) = self.accept_task {
+            t.abort();
+        }
+    }
+
+    pub async fn shutdown_and_wait(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(t) = self.accept_task.take() {
+            t.abort();
+            let _ = t.await;
+        }
     }
 }
 
@@ -156,10 +177,11 @@ async fn handle_connection(
     identity: DeviceIdentity,
     app_cfg: Arc<Mutex<AppConfig>>,
     cfg_store: ConfigStore,
-    committer: Arc<Mutex<Box<dyn StorageCommitter>>>,
+    committer: Arc<dyn StorageCommitter>,
     hooks: Arc<dyn NetworkHooks>,
     callbacks: Arc<dyn ReceiverCallbacks>,
     active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    pairing_gate: Arc<GlobalPairingGate>,
 ) -> Result<()> {
     let mut tls = acceptor.accept(tcp).await?;
     let peer_fp = {
@@ -168,7 +190,10 @@ async fn handle_connection(
             .1
             .peer_certificates()
             .ok_or_else(|| anyhow!("peer certificate missing"))?;
-        sha256_fingerprint(certs[0].as_ref())
+        let first_cert = certs
+            .first()
+            .ok_or_else(|| anyhow!("peer certificate chain empty"))?;
+        sha256_fingerprint(first_cert.as_ref())
     };
 
     let mut role = [0u8; 1];
@@ -185,11 +210,11 @@ async fn handle_connection(
                 committer,
                 callbacks,
                 active_transfers,
+                pairing_gate,
             )
             .await
         }
         STREAM_ROLE_DATA => {
-            // Re-configure socket for DSCP CS1 data priority
             let tcp_ref = tls.get_ref().0;
             let sock_ref = socket2::SockRef::from(tcp_ref);
             let _ = sock_ref.set_tos(linkjet_protocol::constants::DSCP_CS1_TOS);
@@ -220,11 +245,12 @@ async fn handle_control_stream(
     identity: DeviceIdentity,
     app_cfg: Arc<Mutex<AppConfig>>,
     cfg_store: ConfigStore,
-    committer: Arc<Mutex<Box<dyn StorageCommitter>>>,
+    committer: Arc<dyn StorageCommitter>,
     callbacks: Arc<dyn ReceiverCallbacks>,
     active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    pairing_gate: Arc<GlobalPairingGate>,
 ) -> Result<()> {
-    let mut pairing_responder: Option<(Uuid, String, linkjet_protocol::discovery::Platform, PairingResponder)> = None;
+    let mut pending_peer_meta: Option<(Uuid, String, linkjet_protocol::discovery::Platform)> = None;
     let mut current_transfer: Option<Arc<ActiveIncomingTransfer>> = None;
 
     while let Ok(msg) = read_control_msg(&mut tls).await {
@@ -233,20 +259,50 @@ async fn handle_control_stream(
                 write_control_msg(&mut tls, &ControlMsg::Pong(ts)).await?;
             }
             ControlMsg::PairRequest(req) => {
+                // Strictly 1-to-1: refuse pairing if already paired with a different device
+                if let Ok(cfg) = app_cfg.lock() {
+                    if let Some(ref existing) = cfg.trusted_peer {
+                        if existing.cert_fingerprint != peer_fp {
+                            write_control_msg(
+                                &mut tls,
+                                &ControlMsg::PairResult(PairResult {
+                                    accepted: false,
+                                    reason: Some("Already paired with another device. Unpair first.".to_string()),
+                                }),
+                            )
+                            .await?;
+                            break;
+                        }
+                    }
+                }
+
                 let pin = generate_pin();
-                let session_id = Uuid::new_v4();
                 let mut nonce_b = [0u8; 16];
                 rand::thread_rng().fill_bytes(&mut nonce_b);
 
-                callbacks.on_pairing_pin(session_id, req.device_name.clone(), pin.clone());
-                let responder = PairingResponder::new(
-                    pin,
+                let session_id = match pairing_gate.start_session(
+                    pin.clone(),
                     req.nonce_a,
                     nonce_b,
                     peer_fp,
                     identity.fingerprint,
-                );
-                pairing_responder = Some((req.device_id, req.device_name, req.platform, responder));
+                ) {
+                    Ok(sid) => sid,
+                    Err(e) => {
+                        write_control_msg(
+                            &mut tls,
+                            &ControlMsg::PairResult(PairResult {
+                                accepted: false,
+                                reason: Some(e.to_string()),
+                            }),
+                        )
+                        .await?;
+                        break;
+                    }
+                };
+
+                callbacks.on_pairing_pin(session_id, req.device_name.clone(), pin);
+                pending_peer_meta = Some((req.device_id, req.device_name, req.platform));
                 write_control_msg(
                     &mut tls,
                     &ControlMsg::PairChallenge(PairChallenge {
@@ -257,50 +313,74 @@ async fn handle_control_stream(
                 .await?;
             }
             ControlMsg::PairVerify(verify) => {
-                if let Some((dev_id, ref dev_name, platform, ref mut resp)) = pairing_responder {
-                    match resp.verify(&verify.hmac_proof) {
-                        Ok(true) => {
-                            let trusted = TrustedPeer {
-                                device_id: dev_id,
-                                device_name: dev_name.clone(),
-                                platform,
-                                cert_fingerprint: peer_fp,
-                            };
-                            if let Ok(mut cfg) = app_cfg.lock() {
-                                cfg.trusted_peer = Some(trusted.clone());
-                                let _ = cfg_store.save(&cfg);
+                let Some((dev_id, ref dev_name, platform)) = pending_peer_meta else {
+                    write_control_msg(
+                        &mut tls,
+                        &ControlMsg::PairResult(PairResult {
+                            accepted: false,
+                            reason: Some("No pairing request in progress".to_string()),
+                        }),
+                    )
+                    .await?;
+                    break;
+                };
+
+                match pairing_gate.verify_session(verify.session_id, &verify.hmac_proof) {
+                    Ok(true) => {
+                        let trusted = TrustedPeer {
+                            device_id: dev_id,
+                            device_name: dev_name.clone(),
+                            platform,
+                            cert_fingerprint: peer_fp,
+                        };
+                        if let Ok(mut cfg) = app_cfg.lock() {
+                            if let Some(ref existing) = cfg.trusted_peer {
+                                if existing.cert_fingerprint != peer_fp {
+                                    write_control_msg(
+                                        &mut tls,
+                                        &ControlMsg::PairResult(PairResult {
+                                            accepted: false,
+                                            reason: Some("Already paired with another device".to_string()),
+                                        }),
+                                    )
+                                    .await?;
+                                    break;
+                                }
                             }
-                            callbacks.on_peer_paired(trusted);
-                            write_control_msg(
-                                &mut tls,
-                                &ControlMsg::PairResult(PairResult {
-                                    accepted: true,
-                                    reason: None,
-                                }),
-                            )
-                            .await?;
+                            cfg.trusted_peer = Some(trusted.clone());
+                            let _ = cfg_store.save(&cfg);
                         }
-                        Ok(false) => {
-                            write_control_msg(
-                                &mut tls,
-                                &ControlMsg::PairResult(PairResult {
-                                    accepted: false,
-                                    reason: Some("Invalid 4-digit PIN".to_string()),
-                                }),
-                            )
-                            .await?;
-                        }
-                        Err(e) => {
-                            write_control_msg(
-                                &mut tls,
-                                &ControlMsg::PairResult(PairResult {
-                                    accepted: false,
-                                    reason: Some(e.to_string()),
-                                }),
-                            )
-                            .await?;
-                            break;
-                        }
+                        callbacks.on_peer_paired(trusted);
+                        write_control_msg(
+                            &mut tls,
+                            &ControlMsg::PairResult(PairResult {
+                                accepted: true,
+                                reason: None,
+                            }),
+                        )
+                        .await?;
+                        break;
+                    }
+                    Ok(false) => {
+                        write_control_msg(
+                            &mut tls,
+                            &ControlMsg::PairResult(PairResult {
+                                accepted: false,
+                                reason: Some("Invalid 4-digit PIN".to_string()),
+                            }),
+                        )
+                        .await?;
+                    }
+                    Err(e) => {
+                        write_control_msg(
+                            &mut tls,
+                            &ControlMsg::PairResult(PairResult {
+                                accepted: false,
+                                reason: Some(e.to_string()),
+                            }),
+                        )
+                        .await?;
+                        break;
                     }
                 }
             }
@@ -317,11 +397,7 @@ async fn handle_control_stream(
                     break;
                 }
 
-                let (is_configured, staging_dir) = {
-                    let guard = committer.lock().unwrap();
-                    (guard.is_configured(), guard.staging_dir())
-                };
-                if !is_configured {
+                if !committer.is_configured() {
                     callbacks.on_destination_missing();
                     write_control_msg(
                         &mut tls,
@@ -333,6 +409,7 @@ async fn handle_control_stream(
                     .await?;
                     break;
                 }
+                let staging_dir = committer.staging_dir();
 
                 let state_store = TransferStateStore::new(staging_dir);
                 let mut files_map = HashMap::new();
@@ -449,7 +526,6 @@ async fn handle_control_stream(
                 }
                 tracing::info!("receiver: all chunks present for file_id={file_id}");
 
-                // Verify full-file BLAKE3 in blocking pool (bounded 256 KB buffer)
                 let part_path = entry.part_path.clone();
                 let hash_ok = tokio::task::spawn_blocking(move || -> Result<bool> {
                     let mut f = File::open(&part_path)?;
@@ -488,10 +564,13 @@ async fn handle_control_stream(
                 let mut final_path = None;
                 let mut last_err = None;
                 for _ in 0..10 {
-                    let res = {
-                        let guard = committer.lock().unwrap();
-                        guard.commit_file(&entry.part_path, &entry.sanitized_rel, use_subfolder)
-                    };
+                    let committer_cl = committer.clone();
+                    let part_p = entry.part_path.clone();
+                    let rel_p = entry.sanitized_rel.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        committer_cl.commit_file(&part_p, &rel_p, use_subfolder)
+                    })
+                    .await?;
                     match res {
                         Ok(p) => {
                             final_path = Some(p);
@@ -505,11 +584,22 @@ async fn handle_control_stream(
                 }
                 let final_path = match final_path {
                     Some(p) => p,
-                    None => return Err(last_err.unwrap()),
+                    None => {
+                        let err_msg = last_err
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "commit failed".to_string());
+                        let _ = write_control_msg(
+                            &mut tls,
+                            &ControlMsg::TransferFailed {
+                                transfer_id,
+                                reason: err_msg.clone(),
+                            },
+                        )
+                        .await;
+                        return Err(anyhow!(err_msg));
+                    }
                 };
-                if let Ok(s) = entry.state.lock() {
-                    let _ = s.persist();
-                }
+
                 // Remove .linkjet-state file
                 let state_file = entry.part_path.with_extension("linkjet-state");
                 let _ = std::fs::remove_file(state_file);
@@ -585,7 +675,9 @@ async fn handle_data_stream(
     callbacks: Arc<dyn ReceiverCallbacks>,
 ) -> Result<()> {
     let mut header_init = [0u8; 17];
-    tls.read_exact(&mut header_init).await?;
+    tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut header_init))
+        .await
+        .map_err(|_| anyhow!("data stream init timeout"))??;
     let mut transfer_id = [0u8; 16];
     transfer_id.copy_from_slice(&header_init[..16]);
     let _stream_idx = header_init[16];
@@ -605,15 +697,46 @@ async fn handle_data_stream(
     tracing::info!("receiver: data stream loop started stream={_stream_idx}");
 
     loop {
-        tls.read_exact(&mut hdr_buf).await?;
+        tokio::time::timeout(Duration::from_secs(60), tls.read_exact(&mut hdr_buf))
+            .await
+            .map_err(|_| anyhow!("data stream idle timeout waiting for chunk header"))??;
         let hdr = decode_chunk_header(&hdr_buf)?;
         if hdr.is_eof() {
             tracing::info!("receiver: data stream EOF stream={_stream_idx}");
             break;
         }
+
+        let entry = transfer
+            .files
+            .get(&hdr.file_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown file_id {}", hdr.file_id))?;
+
+        if hdr.chunk_index >= entry.meta.total_chunks {
+            return Err(anyhow!(
+                "out-of-bounds chunk_index {} >= {}",
+                hdr.chunk_index,
+                entry.meta.total_chunks
+            ));
+        }
+
+        let expected_len = if hdr.chunk_index + 1 == entry.meta.total_chunks {
+            entry.meta.size - (hdr.chunk_index as u64 * entry.meta.chunk_size as u64)
+        } else {
+            entry.meta.chunk_size as u64
+        };
+        if hdr.payload_len as u64 != expected_len {
+            return Err(anyhow!(
+                "unexpected chunk len {} != expected {}",
+                hdr.payload_len,
+                expected_len
+            ));
+        }
+
         let len = hdr.payload_len as usize;
-        tls.read_exact(&mut chunk_buf[..len]).await?;
-        tracing::info!("receiver: got chunk file={} idx={} len={}", hdr.file_id, hdr.chunk_index, len);
+        tokio::time::timeout(Duration::from_secs(60), tls.read_exact(&mut chunk_buf[..len]))
+            .await
+            .map_err(|_| anyhow!("data stream timeout reading payload"))??;
 
         let actual_hash = *blake3::hash(&chunk_buf[..len]).as_bytes();
         if actual_hash != hdr.chunk_blake3 {
@@ -623,12 +746,6 @@ async fn handle_data_stream(
                 hdr.chunk_index
             ));
         }
-
-        let entry = transfer
-            .files
-            .get(&hdr.file_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown file_id {}", hdr.file_id))?;
 
         let offset = hdr.chunk_index as u64 * entry.meta.chunk_size as u64;
         let data = chunk_buf[..len].to_vec();
@@ -641,29 +758,36 @@ async fn handle_data_stream(
             .ok_or_else(|| anyhow!("part file already closed"))?;
         tokio::task::spawn_blocking(move || pwrite_all(&file, offset, &data)).await??;
 
-        let done_chunks = entry.completed_chunks.fetch_add(1, Ordering::AcqRel) + 1;
-        {
+        let was_newly_completed = {
             let mut dirty = entry.dirty_chunks.lock().unwrap();
-            *dirty += 1;
             let mut state = entry.state.lock().unwrap();
-            if *dirty >= 16 || done_chunks >= entry.meta.total_chunks as u64 {
-                *dirty = 0;
-                let _ = state.mark_chunk_completed(hdr.chunk_index);
-            } else {
-                state.mark_chunk_in_memory(hdr.chunk_index);
+            let already = state.resume_state().is_completed(hdr.chunk_index);
+            if !already {
+                *dirty += 1;
+                let next_done = entry.completed_chunks.load(Ordering::Acquire) + 1;
+                if *dirty >= 16 || next_done >= entry.meta.total_chunks as u64 {
+                    *dirty = 0;
+                    let _ = state.mark_chunk_completed(hdr.chunk_index);
+                } else {
+                    state.mark_chunk_in_memory(hdr.chunk_index);
+                }
             }
-        }
-        if done_chunks >= entry.meta.total_chunks as u64 {
-            entry.all_chunks_done.notify_waiters();
-        }
+            !already
+        };
 
-        let done_bytes = transfer
-            .bytes_received
-            .fetch_add(len as u64, Ordering::AcqRel)
-            + len as u64;
-        let elapsed = transfer.started_at.elapsed().as_secs_f64().max(0.001);
-        let bps = done_bytes as f64 / elapsed;
-        callbacks.on_transfer_progress(transfer_id, done_bytes, transfer.total_bytes, bps);
+        if was_newly_completed {
+            let done_chunks = entry.completed_chunks.fetch_add(1, Ordering::AcqRel) + 1;
+            if done_chunks >= entry.meta.total_chunks as u64 {
+                entry.all_chunks_done.notify_waiters();
+            }
+            let done_bytes = transfer
+                .bytes_received
+                .fetch_add(len as u64, Ordering::AcqRel)
+                + len as u64;
+            let elapsed = transfer.started_at.elapsed().as_secs_f64().max(0.001);
+            let bps = done_bytes as f64 / elapsed;
+            callbacks.on_transfer_progress(transfer_id, done_bytes, transfer.total_bytes, bps);
+        }
     }
 
     let _ = tls.write_all(&[0xAC]).await;

@@ -72,7 +72,7 @@ pub enum FfiEngineEvent {
     PairingFailed { reason: String },
     DestinationNotConfigured,
     TransferStarted { transfer_id: String, total_bytes: u64, outgoing: bool },
-    TransferProgress { transfer_id: String, bytes_done: u64, total_bytes: u64, speed_bps: f64 },
+    TransferProgress { transfer_id: String, bytes_done: u64, total_bytes: u64, speed_bps: f64, outgoing: bool },
     FileCommitted { file_name: String, final_path: String, outgoing: bool },
     TransferCompleted { transfer_id: String, outgoing: bool },
     TransferError { message: String },
@@ -193,11 +193,13 @@ impl CoreEventSink for ListenerAdapter {
                 bytes_done,
                 total_bytes,
                 speed_bps,
+                outgoing,
             } => FfiEngineEvent::TransferProgress {
                 transfer_id,
                 bytes_done,
                 total_bytes,
                 speed_bps,
+                outgoing,
             },
             CoreEvent::FileCommitted {
                 file_name,
@@ -241,10 +243,10 @@ impl LinkJetEngineHandle {
         });
         let data_path = PathBuf::from(&data_dir);
         let custom_committer = bridge_arc.map(|b| {
-            Box::new(AndroidStorageCommitter {
+            Arc::new(AndroidStorageCommitter {
                 staging_dir: data_path.join("staging"),
                 bridge: b,
-            }) as Box<dyn StorageCommitter>
+            }) as Arc<dyn StorageCommitter>
         });
         let sink = Arc::new(ListenerAdapter {
             inner: Arc::from(listener),
@@ -379,15 +381,23 @@ impl LinkJetEngineHandle {
         #[cfg(unix)]
         {
             use std::os::unix::io::FromRawFd;
-            let mut sources = Vec::with_capacity(items.len());
-            for item in items {
-                let rel = sanitize_rel_path(&item.rel_path)?;
-                // SAFETY: Kotlin detaches ParcelFileDescriptor ownership directly to Rust core.
-                let file = unsafe { std::fs::File::from_raw_fd(item.raw_fd) };
+            // Wrap every raw_fd in RAII File immediately so any subsequent error closes all FDs.
+            let opened: Vec<(Arc<std::fs::File>, String, u64)> = items
+                .into_iter()
+                .map(|item| {
+                    // SAFETY: Kotlin detached ParcelFileDescriptor ownership directly to Rust core.
+                    let file = unsafe { std::fs::File::from_raw_fd(item.raw_fd) };
+                    (Arc::new(file), item.rel_path, item.size)
+                })
+                .collect();
+
+            let mut sources = Vec::with_capacity(opened.len());
+            for (file, raw_rel, size) in opened {
+                let rel = sanitize_rel_path(&raw_rel)?;
                 sources.push(SendSource::RawFd {
-                    file: Arc::new(file),
+                    file,
                     rel_path: rel,
-                    size: item.size,
+                    size,
                 });
             }
             self.engine.send_sources(sources)?;

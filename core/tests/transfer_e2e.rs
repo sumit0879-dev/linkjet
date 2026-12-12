@@ -69,10 +69,11 @@ async fn parallel_tls_transfer_preserves_folders_and_verifies_blake3() {
     let tls_b = build_tls_configs(&id_b).unwrap();
     let hooks = Arc::new(DefaultNetworkHooks);
 
-    let committer_b = Arc::new(Mutex::new(Box::new(NativeStorageCommitter::new(
-        save_b.clone(),
-        dir_b.path().join("staging"),
-    )) as Box<dyn linkjet_core::storage::StorageCommitter>));
+    let committer_b: Arc<dyn linkjet_core::storage::StorageCommitter> =
+        Arc::new(NativeStorageCommitter::new(
+            save_b.clone(),
+            dir_b.path().join("staging"),
+        ));
     let cb = Arc::new(TestCallbacks {
         committed: Mutex::new(Vec::new()),
         done: Notify::new(),
@@ -158,10 +159,11 @@ async fn unconfigured_destination_rejects_cleanly() {
     let tls_b = build_tls_configs(&id_b).unwrap();
     let hooks = Arc::new(DefaultNetworkHooks);
 
-    let committer_b = Arc::new(Mutex::new(Box::new(NativeStorageCommitter::with_optional(
-        None,
-        dir_b.path().join("staging"),
-    )) as Box<dyn linkjet_core::storage::StorageCommitter>));
+    let committer_b: Arc<dyn linkjet_core::storage::StorageCommitter> =
+        Arc::new(NativeStorageCommitter::with_optional(
+            None,
+            dir_b.path().join("staging"),
+        ));
     let cb = Arc::new(TestCallbacks {
         committed: Mutex::new(Vec::new()),
         done: Notify::new(),
@@ -257,10 +259,11 @@ async fn auto_resume_skips_already_completed_chunks() {
     let tls_a = build_tls_configs(&id_a).unwrap();
     let tls_b = build_tls_configs(&id_b).unwrap();
     let hooks = Arc::new(DefaultNetworkHooks);
-    let committer_b = Arc::new(Mutex::new(Box::new(NativeStorageCommitter::new(
-        save_b.clone(),
-        staging,
-    )) as Box<dyn linkjet_core::storage::StorageCommitter>));
+    let committer_b: Arc<dyn linkjet_core::storage::StorageCommitter> =
+        Arc::new(NativeStorageCommitter::new(
+            save_b.clone(),
+            staging,
+        ));
     let cb = Arc::new(TestCallbacks {
         committed: Mutex::new(Vec::new()),
         done: Notify::new(),
@@ -299,4 +302,13 @@ async fn auto_resume_skips_already_completed_chunks() {
 
     assert_eq!(fs::read(save_b.join("resume_me.bin")).unwrap(), data);
     server_b.shutdown();
+}
+
+#[test]
+fn collect_send_sources_handles_empty_folder_without_panicking() {
+    let dir = tempdir().unwrap();
+    let empty_sub = dir.path().join("EmptyFolder");
+    fs::create_dir_all(&empty_sub).unwrap();
+    let sources = linkjet_core::transfer::sender::collect_send_sources(&[empty_sub]).unwrap();
+    assert!(sources.is_empty());
 }

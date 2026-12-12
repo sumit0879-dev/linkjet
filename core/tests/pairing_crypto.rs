@@ -67,3 +67,21 @@ fn pairing_pin_proof_and_lockout_enforced() {
     let mut fresh = PairingResponder::new(pin.clone(), nonce_a, nonce_b, init_fp, recv_fp);
     assert!(fresh.verify(&good).unwrap());
 }
+
+#[test]
+fn global_pairing_lockout_persists_across_sessions() {
+    use linkjet_core::crypto::GlobalPairingGate;
+    let gate = GlobalPairingGate::new();
+    let s1 = gate.start_session("1111".into(), [1; 16], [2; 16], [3; 32], [4; 32]).unwrap();
+    let wrong = [0xFFu8; 32];
+
+    assert!(!gate.verify_session(s1, &wrong).unwrap());
+    assert!(!gate.verify_session(s1, &wrong).unwrap());
+    assert!(!gate.verify_session(s1, &wrong).unwrap());
+
+    // Starting a brand-new session/connection must still be blocked by global 30s lockout!
+    let err = gate
+        .start_session("2222".into(), [5; 16], [6; 16], [3; 32], [4; 32])
+        .expect_err("new connection must not reset brute-force lockout");
+    assert!(err.to_string().contains("locked"));
+}

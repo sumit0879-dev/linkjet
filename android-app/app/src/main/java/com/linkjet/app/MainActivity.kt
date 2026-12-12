@@ -76,9 +76,11 @@ private fun LinkJetDashboard(app: LinkJetApp) {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            app.storageBridge.setSaveTreeUri(uri)
-            app.engine.setSaveDir(uri.toString())
-            app.refreshStateFromEngine()
+            runCatching {
+                app.storageBridge.setSaveTreeUri(uri)
+                app.engine.setSaveDir(uri.toString())
+                app.refreshStateFromEngine()
+            }.onFailure { app.showErrorBanner("Folder error: ${it.message}") }
         }
     }
 
@@ -100,7 +102,9 @@ private fun LinkJetDashboard(app: LinkJetApp) {
             prompt = prompt,
             onDismiss = { app.dismissPinPrompt() },
             onSubmit = { pin ->
-                app.engine.submitPairPin(prompt.sessionId, pin)
+                runCatching {
+                    app.engine.submitPairPin(prompt.sessionId, pin)
+                }.onFailure { app.showErrorBanner("Pairing error: ${it.message}") }
                 app.dismissPinPrompt()
             }
         )
@@ -174,8 +178,10 @@ private fun LinkJetDashboard(app: LinkJetApp) {
                             Text("${paired.deviceName} • ${if (paired.online) "Online (${paired.ip})" else "Offline"}")
                             Spacer(Modifier.height(8.dp))
                             OutlinedButton(onClick = {
-                                app.engine.unpair()
-                                app.refreshStateFromEngine()
+                                runCatching {
+                                    app.engine.unpair()
+                                    app.refreshStateFromEngine()
+                                }.onFailure { app.showErrorBanner("Unpair error: ${it.message}") }
                             }) {
                                 Text("Unpair Laptop")
                             }
@@ -184,7 +190,11 @@ private fun LinkJetDashboard(app: LinkJetApp) {
                             if (candidate != null) {
                                 Text("Found on LAN: ${candidate.deviceName} (${candidate.ip})")
                                 Spacer(Modifier.height(8.dp))
-                                Button(onClick = { app.engine.startPairing(candidate.deviceId) }) {
+                                Button(onClick = {
+                                    runCatching {
+                                        app.engine.startPairing(candidate.deviceId)
+                                    }.onFailure { app.showErrorBanner("Pairing error: ${it.message}") }
+                                }) {
                                     Text("Pair with 4-Digit PIN")
                                 }
                             } else {
@@ -227,8 +237,10 @@ private fun LinkJetDashboard(app: LinkJetApp) {
                             Switch(
                                 checked = state.useSubfolder,
                                 onCheckedChange = { enabled ->
-                                    app.engine.setUseSubfolder(enabled)
-                                    app.refreshStateFromEngine()
+                                    runCatching {
+                                        app.engine.setUseSubfolder(enabled)
+                                        app.refreshStateFromEngine()
+                                    }.onFailure { app.showErrorBanner("Settings error: ${it.message}") }
                                 }
                             )
                         }

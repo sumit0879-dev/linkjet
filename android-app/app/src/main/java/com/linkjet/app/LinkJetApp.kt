@@ -153,6 +153,10 @@ class LinkJetApp : Application() {
         _uiState.update { it.copy(statusBanner = null) }
     }
 
+    fun showErrorBanner(msg: String) {
+        _uiState.update { it.copy(statusBanner = msg) }
+    }
+
     private fun handleCoreEvent(event: FfiEngineEvent) {
         _alerts.tryEmit(event)
         when (event) {
@@ -216,7 +220,7 @@ class LinkJetApp : Application() {
                             bytesDone = event.bytesDone.toLong(),
                             totalBytes = event.totalBytes.toLong(),
                             speedMbps = event.speedBps / (1024.0 * 1024.0),
-                            outgoing = false
+                            outgoing = event.outgoing
                         )
                     )
                 }

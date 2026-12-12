@@ -13,8 +13,9 @@ use rustls::{
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -155,6 +156,95 @@ impl PairingResponder {
             self.locked_until = Some(Instant::now() + Duration::from_secs(PAIR_LOCKOUT_SECS));
         }
         Ok(false)
+    }
+}
+
+/// Server-wide pairing gate enforcing session_id matching and brute-force lockout
+/// across all TCP connections and PairRequest attempts.
+pub struct GlobalPairingGate {
+    inner: Mutex<GlobalPairingInner>,
+}
+
+struct GlobalPairingInner {
+    failed_attempts: u8,
+    locked_until: Option<Instant>,
+    active_session: Option<(Uuid, PairingResponder)>,
+}
+
+impl Default for GlobalPairingGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlobalPairingGate {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(GlobalPairingInner {
+                failed_attempts: 0,
+                locked_until: None,
+                active_session: None,
+            }),
+        }
+    }
+
+    pub fn check_locked(inner: &mut GlobalPairingInner) -> Result<()> {
+        if let Some(until) = inner.locked_until {
+            if Instant::now() < until {
+                return Err(anyhow!("pairing locked after too many failed attempts"));
+            }
+            inner.locked_until = None;
+            inner.failed_attempts = 0;
+        }
+        Ok(())
+    }
+
+    pub fn start_session(
+        &self,
+        pin: String,
+        nonce_a: [u8; 16],
+        nonce_b: [u8; 16],
+        initiator_fp: [u8; 32],
+        receiver_fp: [u8; 32],
+    ) -> Result<Uuid> {
+        let mut g = self.inner.lock().unwrap();
+        Self::check_locked(&mut g)?;
+        let session_id = Uuid::new_v4();
+        let resp = PairingResponder::new(pin, nonce_a, nonce_b, initiator_fp, receiver_fp);
+        g.active_session = Some((session_id, resp));
+        Ok(session_id)
+    }
+
+    pub fn verify_session(&self, session_id: Uuid, proof: &[u8; 32]) -> Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        Self::check_locked(&mut g)?;
+        let Some((active_id, ref mut resp)) = g.active_session else {
+            return Err(anyhow!("no active pairing session"));
+        };
+        if active_id != session_id {
+            return Err(anyhow!("pairing session_id mismatch"));
+        }
+        match resp.verify(proof) {
+            Ok(true) => {
+                g.failed_attempts = 0;
+                g.locked_until = None;
+                g.active_session = None;
+                Ok(true)
+            }
+            Ok(false) => {
+                g.failed_attempts = g.failed_attempts.saturating_add(1);
+                if g.failed_attempts >= PAIR_MAX_ATTEMPTS {
+                    g.locked_until = Some(Instant::now() + Duration::from_secs(PAIR_LOCKOUT_SECS));
+                    g.active_session = None;
+                    return Err(anyhow!("pairing locked after too many failed attempts"));
+                }
+                Ok(false)
+            }
+            Err(e) => {
+                g.active_session = None;
+                Err(e)
+            }
+        }
     }
 }
 

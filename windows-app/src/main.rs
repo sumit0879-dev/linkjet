@@ -54,8 +54,6 @@ fn main() -> anyhow::Result<()> {
         let handle = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr()))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if !send_paths.is_empty() {
-                // Retry briefly in case daemon pipe is still initializing
-                std::thread::sleep(Duration::from_millis(300));
                 let _ = ipc::pipe::try_send_to_running_instance(&send_paths);
             }
             return Ok(());
