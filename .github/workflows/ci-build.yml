@@ -31,14 +31,7 @@ jobs:
         if: failure() && matrix.os == 'windows-latest'
         shell: pwsh
         run: |
-          $testExe = Get-ChildItem -Path target\debug -Recurse -Filter "linkjet-*.exe" -ErrorAction SilentlyContinue | Where-Object { $_.DirectoryName -like "*\out" } | Select-Object -First 1 -ExpandProperty FullName
-          $cdb = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits" -Recurse -Filter "cdb.exe" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
-          Write-Host "testExe=$testExe cdb=$cdb"
-          if ($cdb -and $testExe) {
-            & $cdb -g -G -lines -c "g; r; kb 30; ~* kb 10; lm; q" $testExe --nocapture
-          }
-          Write-Host "=== Testing release mode ==="
-          cargo test -p linkjet-windows --release -- --nocapture
+          cargo tree -p linkjet-windows --target x86_64-pc-windows-msvc | Select-String "windows|winapi|vert" -Context 3,0
 
   build-windows:
     name: Build Windows GUI Exe
