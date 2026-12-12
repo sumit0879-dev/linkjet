@@ -27,6 +27,14 @@ jobs:
         env:
           RUST_LOG: info
         run: cargo test --workspace -- --nocapture
+      - name: Diagnose Windows crash (on failure)
+        if: failure() && matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000,1001} -MaxEvents 5 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message
+          cargo test -p linkjet-windows -- --test-threads=1 --nocapture
+          cargo test -p linkjet-windows -- --nocapture updater::tests::semver_comparison_works
+          cargo test -p linkjet-windows -- --nocapture ipc::tests::batcher_merges_rapid_explorer_selections_into_one_batch
 
   build-windows:
     name: Build Windows GUI Exe
