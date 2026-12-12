@@ -86,7 +86,7 @@ data class LinkJetUiState(
     val themeId: ThemeId = ThemeId.MIDNIGHT_JET,
     val updateUi: UpdateUiState = UpdateUiState.Idle,
     val showWhatsNew: Boolean = false,
-    val whatsNewNotes: String = defaultWhatsNewNotes(),
+    val whatsNewNotes: String = LinkJetApp.defaultWhatsNewNotes(),
     val preparingSend: Boolean = false
 )
 

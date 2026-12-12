@@ -143,7 +143,7 @@ enum UpdaterMsg {
 pub struct LinkJetGuiApp {
     engine: Arc<LinkJetEngine>,
     shared_state: Arc<Mutex<SharedUiState>>,
-    tray: Arc<TrayHandle>,
+    tray: TrayHandle,
     data_dir: PathBuf,
     exe_path: PathBuf,
     batch_tx: mpsc::Sender<PathBuf>,
@@ -172,7 +172,7 @@ impl LinkJetGuiApp {
     pub fn run(
         engine: Arc<LinkJetEngine>,
         shared_state: Arc<Mutex<SharedUiState>>,
-        tray: Arc<TrayHandle>,
+        tray: TrayHandle,
         data_dir: PathBuf,
         exe_path: PathBuf,
         batch_tx: mpsc::Sender<PathBuf>,
@@ -483,6 +483,10 @@ impl LinkJetGuiApp {
         if need_refresh_reg {
             self.ctx_registered_cached = is_context_menu_registered();
             self.autostart_cached = is_autostart_enabled();
+            let sub = self.engine.get_config().use_linkjet_subfolder;
+            self.tray.subfolder_item.set_checked(sub);
+            self.tray.ctx_menu_item.set_checked(self.ctx_registered_cached);
+            self.tray.autostart_item.set_checked(self.autostart_cached);
         }
 
         if let Some(dir_opt) = pending_save {

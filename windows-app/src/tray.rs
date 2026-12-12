@@ -368,6 +368,18 @@ impl CoreEventSink for GuiEventSink {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct TrayMenuIds {
+    pub open_id: String,
+    pub send_files_id: String,
+    pub send_folder_id: String,
+    pub unpair_id: String,
+    pub subfolder_id: String,
+    pub ctx_menu_id: String,
+    pub autostart_id: String,
+    pub quit_id: String,
+}
+
 pub struct TrayHandle {
     pub _tray: TrayIcon,
     pub open_id: MenuId,
@@ -378,6 +390,21 @@ pub struct TrayHandle {
     pub ctx_menu_item: CheckMenuItem,
     pub autostart_item: CheckMenuItem,
     pub quit_id: MenuId,
+}
+
+impl TrayHandle {
+    pub fn ids(&self) -> TrayMenuIds {
+        TrayMenuIds {
+            open_id: self.open_id.as_ref().to_string(),
+            send_files_id: self.send_files_id.as_ref().to_string(),
+            send_folder_id: self.send_folder_id.as_ref().to_string(),
+            unpair_id: self.unpair_id.as_ref().to_string(),
+            subfolder_id: self.subfolder_item.id().as_ref().to_string(),
+            ctx_menu_id: self.ctx_menu_item.id().as_ref().to_string(),
+            autostart_id: self.autostart_item.id().as_ref().to_string(),
+            quit_id: self.quit_id.as_ref().to_string(),
+        }
+    }
 }
 
 pub fn create_tray(engine: &LinkJetEngine) -> Result<TrayHandle> {
@@ -441,7 +468,7 @@ pub fn create_tray(engine: &LinkJetEngine) -> Result<TrayHandle> {
 /// Dedicated background thread so tray clicks and menu items ALWAYS work even while
 /// the eframe GUI window is hidden to tray.
 pub fn spawn_tray_event_worker(
-    tray: Arc<TrayHandle>,
+    ids: TrayMenuIds,
     engine: Arc<LinkJetEngine>,
     shared_state: Arc<Mutex<SharedUiState>>,
     exe_path: PathBuf,
@@ -471,9 +498,10 @@ pub fn spawn_tray_event_worker(
             }
 
             while let Ok(ev) = menu_rx.try_recv() {
-                if ev.id == tray.open_id {
+                let id_str = ev.id.as_ref();
+                if id_str == ids.open_id {
                     wake_and_focus_dashboard(&shared_state);
-                } else if ev.id == tray.send_files_id {
+                } else if id_str == ids.send_files_id {
                     if !dialog_busy.swap(true, Ordering::AcqRel) {
                         let btx = batch_tx.clone();
                         let flag = dialog_busy.clone();
@@ -486,7 +514,7 @@ pub fn spawn_tray_event_worker(
                             flag.store(false, Ordering::Release);
                         });
                     }
-                } else if ev.id == tray.send_folder_id {
+                } else if id_str == ids.send_folder_id {
                     if !dialog_busy.swap(true, Ordering::AcqRel) {
                         let btx = batch_tx.clone();
                         let flag = dialog_busy.clone();
@@ -497,7 +525,7 @@ pub fn spawn_tray_event_worker(
                             flag.store(false, Ordering::Release);
                         });
                     }
-                } else if ev.id == tray.unpair_id {
+                } else if id_str == ids.unpair_id {
                     match engine.unpair() {
                         Ok(()) => {
                             show_toast("LinkJet", "Trusted device unpaired.");
@@ -510,43 +538,45 @@ pub fn spawn_tray_event_worker(
                         }
                     }
                     request_ui_repaint();
-                } else if ev.id == *tray.subfolder_item.id() {
-                    let next = tray.subfolder_item.is_checked();
+                } else if id_str == ids.subfolder_id {
+                    let next = !engine.get_config().use_linkjet_subfolder;
                     if let Err(e) = engine.set_use_subfolder(next) {
-                        tray.subfolder_item.set_checked(!next);
                         if let Ok(mut st) = shared_state.lock() {
                             st.status_banner = Some((format!("Setting failed: {e}"), true));
                         }
                     }
+                    if let Ok(mut st) = shared_state.lock() {
+                        st.registry_dirty = true;
+                    }
                     request_ui_repaint();
-                } else if ev.id == *tray.ctx_menu_item.id() {
-                    let next = tray.ctx_menu_item.is_checked();
+                } else if id_str == ids.ctx_menu_id {
+                    let next = !is_context_menu_registered();
                     let res = if next {
                         register_context_menu(&exe_path)
                     } else {
                         unregister_context_menu()
                     };
                     if let Err(e) = res {
-                        tray.ctx_menu_item.set_checked(!next);
                         if let Ok(mut st) = shared_state.lock() {
                             st.status_banner = Some((format!("Registry failed: {e}"), true));
                         }
-                    } else if let Ok(mut st) = shared_state.lock() {
+                    }
+                    if let Ok(mut st) = shared_state.lock() {
                         st.registry_dirty = true;
                     }
                     request_ui_repaint();
-                } else if ev.id == *tray.autostart_item.id() {
-                    let next = tray.autostart_item.is_checked();
+                } else if id_str == ids.autostart_id {
+                    let next = !is_autostart_enabled();
                     if let Err(e) = set_autostart(&exe_path, next) {
-                        tray.autostart_item.set_checked(!next);
                         if let Ok(mut st) = shared_state.lock() {
                             st.status_banner = Some((format!("Autostart failed: {e}"), true));
                         }
-                    } else if let Ok(mut st) = shared_state.lock() {
+                    }
+                    if let Ok(mut st) = shared_state.lock() {
                         st.registry_dirty = true;
                     }
                     request_ui_repaint();
-                } else if ev.id == tray.quit_id {
+                } else if id_str == ids.quit_id {
                     engine.stop();
                     std::process::exit(0);
                 }

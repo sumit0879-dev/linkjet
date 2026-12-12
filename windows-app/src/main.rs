@@ -194,9 +194,9 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    let tray_handle = Arc::new(tray::create_tray(&engine)?);
+    let tray_handle = tray::create_tray(&engine)?;
     tray::spawn_tray_event_worker(
-        tray_handle.clone(),
+        tray_handle.ids(),
         engine.clone(),
         shared_state.clone(),
         exe_path.clone(),
