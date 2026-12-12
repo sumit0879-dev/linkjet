@@ -3,6 +3,7 @@ name = "linkjet-windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "linkjet"
@@ -18,8 +19,12 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+raw-window-handle = "0.6"
 ureq = { version = "2.10", features = ["json"] }
 tray-icon = "0.19"
 rfd = { version = "0.15", default-features = false }

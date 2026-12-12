@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
+pub const CMD_SHOW_WINDOW: &str = "__LINKJET_SHOW__";
+
 /// Debounces multiple rapid Explorer `--send` invocations (e.g., 10 files selected
 /// simultaneously) into a single batch transfer over a 250ms window.
 pub fn spawn_path_batcher<F>(window: Duration, mut on_batch: F) -> mpsc::Sender<PathBuf>
@@ -35,13 +37,14 @@ where
 
 #[cfg(windows)]
 pub mod pipe {
+    use super::CMD_SHOW_WINDOW;
     use anyhow::{anyhow, Result};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
         FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
@@ -60,10 +63,10 @@ pub mod pipe {
             .collect()
     }
 
-    pub fn try_send_to_running_instance(paths: &[PathBuf]) -> Result<()> {
+    fn send_raw_payload(payload: &str) -> Result<()> {
         let wide = to_wide(PIPE_NAME);
         let mut last_err = anyhow!("no running instance pipe");
-        for _ in 0..20 {
+        for _ in 0..25 {
             let handle_res = unsafe {
                 CreateFileW(
                     PCWSTR(wide.as_ptr()),
@@ -77,85 +80,104 @@ pub mod pipe {
             };
             match handle_res {
                 Ok(handle) if handle != INVALID_HANDLE_VALUE => {
-                    let payload = paths
-                        .iter()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        + "\n";
+                    let bytes = payload.as_bytes();
                     let mut written = 0u32;
-                    let res = unsafe {
-                        WriteFile(handle, Some(payload.as_bytes()), Some(&mut written), None)
-                    };
+                    let wr = unsafe { WriteFile(handle, Some(bytes), Some(&mut written), None) };
                     unsafe {
                         let _ = CloseHandle(handle);
                     }
-                    res?;
+                    wr?;
                     return Ok(());
                 }
-                Ok(_) => {}
+                Ok(_) => last_err = anyhow!("invalid pipe handle"),
                 Err(e) => {
-                    last_err = e.into();
+                    last_err = anyhow!("pipe connect failed: {e}");
+                    unsafe {
+                        let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 150);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
                 }
             }
-            unsafe {
-                let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 50);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         Err(last_err)
     }
 
-    pub fn start_pipe_server(batch_tx: mpsc::Sender<PathBuf>) {
-        // Spawn 4 concurrent pipe listeners so Explorer multi-select never hits PIPE_BUSY drops.
-        for _ in 0..4 {
-            let btx = batch_tx.clone();
-            std::thread::spawn(move || {
-                let wide = to_wide(PIPE_NAME);
-                loop {
-                    let pipe = unsafe {
-                        CreateNamedPipeW(
-                            PCWSTR(wide.as_ptr()),
-                            PIPE_ACCESS_INBOUND,
-                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                            16,
-                            4096,
-                            4096,
-                            0,
-                            None,
-                        )
-                    };
-                    if pipe == INVALID_HANDLE_VALUE {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        continue;
-                    }
-                    let connected = unsafe { ConnectNamedPipe(pipe, None) };
-                    if connected.is_ok() {
-                        let mut buf = [0u8; 8192];
-                        let mut total = Vec::new();
-                        loop {
-                            let mut read = 0u32;
-                            let ok = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) };
-                            if ok.is_err() || read == 0 {
-                                break;
-                            }
-                            total.extend_from_slice(&buf[..read as usize]);
+    pub fn try_send_to_running_instance(paths: &[PathBuf]) -> Result<()> {
+        let payload = paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        send_raw_payload(&payload)
+    }
+
+    pub fn try_send_show_to_running_instance() -> Result<()> {
+        send_raw_payload(&format!("{CMD_SHOW_WINDOW}\n"))
+    }
+
+    pub fn start_pipe_server<F>(batch_tx: mpsc::Sender<PathBuf>, on_show: Arc<F>)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        std::thread::spawn(move || {
+            let wide = to_wide(PIPE_NAME);
+            loop {
+                let pipe = unsafe {
+                    CreateNamedPipeW(
+                        PCWSTR(wide.as_ptr()),
+                        PIPE_ACCESS_INBOUND,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        4,
+                        4096,
+                        65_536,
+                        0,
+                        None,
+                    )
+                };
+                if pipe == INVALID_HANDLE_VALUE {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+                    Ok(()) => true,
+                    Err(e) if e.code() == ERROR_PIPE_CONNECTED.into() => true,
+                    Err(_) => false,
+                };
+                if connected {
+                    let mut total = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let mut read = 0u32;
+                        let ok =
+                            unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) };
+                        if ok.is_err() || read == 0 {
+                            break;
                         }
-                        let text = String::from_utf8_lossy(&total);
-                        for line in text.lines() {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                let _ = btx.send(PathBuf::from(trimmed));
+                        total.extend_from_slice(&buf[..read as usize]);
+                    }
+                    let text = String::from_utf8_lossy(&total);
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed == CMD_SHOW_WINDOW {
+                            on_show();
+                        } else {
+                            let pb = PathBuf::from(trimmed);
+                            if pb.exists() {
+                                let _ = batch_tx.send(pb);
                             }
                         }
-                    }
-                    unsafe {
-                        let _ = DisconnectNamedPipe(pipe);
-                        let _ = CloseHandle(pipe);
                     }
                 }
-            });
-        }
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe);
+                    let _ = CloseHandle(pipe);
+                }
+            }
+        });
     }
 }
 

@@ -67,9 +67,10 @@ pub enum FfiEngineEvent {
     PeerDiscovered { peer: FfiPeerInfo },
     PeerLost { device_id: String },
     PairingPinDisplay { session_id: String, peer_name: String, pin: String },
-    PairingPinInputRequired { session_id: String, peer_name: String },
+    PairingPinInputRequired { session_id: String, peer_name: String, error_hint: Option<String> },
     PairingCompleted { peer_name: String },
     PairingFailed { reason: String },
+    Unpaired,
     DestinationNotConfigured,
     TransferStarted { transfer_id: String, total_bytes: u64, outgoing: bool },
     TransferProgress { transfer_id: String, bytes_done: u64, total_bytes: u64, speed_bps: f64, outgoing: bool },
@@ -171,14 +172,17 @@ impl CoreEventSink for ListenerAdapter {
             CoreEvent::PairingPinInputRequired {
                 session_id,
                 peer_name,
+                error_hint,
             } => FfiEngineEvent::PairingPinInputRequired {
                 session_id: session_id.to_string(),
                 peer_name,
+                error_hint,
             },
             CoreEvent::PairingCompleted(p) => FfiEngineEvent::PairingCompleted {
                 peer_name: p.device_name,
             },
             CoreEvent::PairingFailed(reason) => FfiEngineEvent::PairingFailed { reason },
+            CoreEvent::Unpaired => FfiEngineEvent::Unpaired,
             CoreEvent::DestinationNotConfigured => FfiEngineEvent::DestinationNotConfigured,
             CoreEvent::TransferStarted {
                 transfer_id,
@@ -376,6 +380,24 @@ impl LinkJetEngineHandle {
 
     pub fn unpair(&self) -> std::result::Result<(), EngineFfiError> {
         self.engine.unpair()?;
+        Ok(())
+    }
+
+    pub fn cancel_pairing(&self, session_id: String) -> std::result::Result<(), EngineFfiError> {
+        let uuid = Uuid::parse_str(&session_id).map_err(|e| EngineFfiError::Message {
+            msg: e.to_string(),
+        })?;
+        self.engine.cancel_pairing(uuid);
+        Ok(())
+    }
+
+    pub fn clear_transfer_history(&self) -> std::result::Result<(), EngineFfiError> {
+        self.engine.clear_transfer_history()?;
+        Ok(())
+    }
+
+    pub fn set_device_name(&self, name: String) -> std::result::Result<(), EngineFfiError> {
+        self.engine.set_device_name(name)?;
         Ok(())
     }
 

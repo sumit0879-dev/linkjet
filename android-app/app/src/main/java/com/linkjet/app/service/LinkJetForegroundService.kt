@@ -12,6 +12,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -26,15 +27,20 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import uniffi.linkjet_core.FfiEngineEvent
 import java.net.Inet4Address
+import java.util.concurrent.atomic.AtomicInteger
 
 class LinkJetForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var notificationManager: NotificationManager
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     @Volatile
     private var activeNetwork: Network? = null
+
+    @Volatile
+    private var receivedBatchCount = 0
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -60,6 +66,7 @@ class LinkJetForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        val myGen = serviceGen.incrementAndGet()
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createChannels()
@@ -67,8 +74,10 @@ class LinkJetForegroundService : Service() {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
         val notification = NotificationCompat.Builder(this, CHANNEL_LISTENER)
@@ -91,13 +100,25 @@ class LinkJetForegroundService : Service() {
             startForeground(NOTIF_SERVICE_ID, notification)
         }
 
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            multicastLock = wm.createMulticastLock("LinkJetDiscovery").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+
         val wifiReq = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        connectivityManager.registerNetworkCallback(wifiReq, networkCallback)
+        runCatching {
+            connectivityManager.registerNetworkCallback(wifiReq, networkCallback)
+        }
 
         val app = application as LinkJetApp
-        scope.launch(Dispatchers.IO) {
+        app.appScope.launch {
+            if (serviceGen.get() != myGen) return@launch
             try {
                 app.engine.startListening()
                 app.setListeningState(true)
@@ -114,12 +135,21 @@ class LinkJetForegroundService : Service() {
         scope.launch {
             app.alerts.collect { event ->
                 when (event) {
-                    is FfiEngineEvent.PairingPinDisplay -> postAlertNotification(
-                        NOTIF_PIN_ID,
-                        "LinkJet Pairing PIN: ${event.pin}",
-                        "Enter PIN ${event.pin} on ${event.peerName} to trust this device.",
-                        highPriority = true
+                    is FfiEngineEvent.PairingPinDisplay -> postPinNotification(
+                        title = "LinkJet Pairing PIN: ${event.pin}",
+                        body = "Enter PIN ${event.pin} on ${event.peerName} to connect."
                     )
+
+                    is FfiEngineEvent.PairingPinInputRequired -> postPinNotification(
+                        title = "LinkJet Pairing Request",
+                        body = "Tap to enter the 4-digit PIN from ${event.peerName}."
+                    )
+
+                    is FfiEngineEvent.PairingCompleted,
+                    is FfiEngineEvent.PairingFailed,
+                    is FfiEngineEvent.Unpaired -> {
+                        notificationManager.cancel(NOTIF_PIN_ID)
+                    }
 
                     is FfiEngineEvent.DestinationNotConfigured -> postAlertNotification(
                         NOTIF_ALERT_ID,
@@ -128,13 +158,34 @@ class LinkJetForegroundService : Service() {
                         highPriority = true
                     )
 
+                    is FfiEngineEvent.TransferStarted -> {
+                        if (!event.outgoing) {
+                            receivedBatchCount = 0
+                        }
+                    }
+
                     is FfiEngineEvent.FileCommitted -> if (!event.outgoing) {
-                        postAlertNotification(
-                            NOTIF_ALERT_ID,
-                            "Received ${event.fileName}",
-                            "Saved to ${event.finalPath}",
-                            highPriority = false
-                        )
+                        receivedBatchCount++
+                        if (receivedBatchCount == 1) {
+                            postAlertNotification(
+                                NOTIF_ALERT_ID,
+                                "Received ${event.fileName}",
+                                "Saved to ${event.finalPath}",
+                                highPriority = false
+                            )
+                        }
+                    }
+
+                    is FfiEngineEvent.TransferCompleted -> {
+                        if (!event.outgoing && receivedBatchCount > 1) {
+                            postAlertNotification(
+                                NOTIF_ALERT_ID,
+                                "Received $receivedBatchCount files",
+                                "All files verified and saved via LinkJet.",
+                                highPriority = false
+                            )
+                        }
+                        receivedBatchCount = 0
                     }
 
                     is FfiEngineEvent.TransferCancelled -> postAlertNotification(
@@ -162,20 +213,35 @@ class LinkJetForegroundService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        (application as LinkJetApp).engine.triggerDiscovery()
+        (application as LinkJetApp).triggerDiscovery()
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
+        super.onTimeout(startId, fgsType)
+    }
+
     override fun onDestroy() {
+        val deadGen = serviceGen.get()
         try {
             connectivityManager.unregisterNetworkCallback(networkCallback)
         } catch (_: Throwable) {
         }
+        try {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        } catch (_: Throwable) {
+        }
+        scope.cancel()
+
         val app = application as LinkJetApp
-        scope.launch(Dispatchers.IO) {
-            app.engine.stopListening()
-            app.setListeningState(false)
-            scope.cancel()
+        app.appScope.launch {
+            if (serviceGen.get() == deadGen) {
+                app.engine.stopListening()
+                app.setListeningState(false)
+            }
         }
         super.onDestroy()
     }
@@ -209,6 +275,30 @@ class LinkJetForegroundService : Service() {
         notificationManager.createNotificationChannel(alertChannel)
     }
 
+    private fun postPinNotification(title: String, body: String) {
+        val fullScreenIntent = PendingIntent.getActivity(
+            this,
+            NOTIF_PIN_ID,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_stat_linkjet)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setFullScreenIntent(fullScreenIntent, true)
+            .setContentIntent(fullScreenIntent)
+            .setAutoCancel(true)
+            .build()
+        notificationManager.notify(NOTIF_PIN_ID, notif)
+    }
+
     private fun postAlertNotification(
         id: Int,
         title: String,
@@ -218,7 +308,9 @@ class LinkJetForegroundService : Service() {
         val openIntent = PendingIntent.getActivity(
             this,
             id,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERTS)
@@ -227,6 +319,7 @@ class LinkJetForegroundService : Service() {
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(if (highPriority) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(openIntent)
             .build()
@@ -241,6 +334,8 @@ class LinkJetForegroundService : Service() {
         private const val NOTIF_SERVICE_ID = 1001
         private const val NOTIF_PIN_ID = 1002
         private const val NOTIF_ALERT_ID = 1003
+
+        private val serviceGen = AtomicInteger(0)
 
         fun start(context: Context) {
             val intent = Intent(context, LinkJetForegroundService::class.java).apply {

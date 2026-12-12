@@ -10,7 +10,7 @@ use crate::net_utils::NetworkHooks;
 use crate::storage::{NativeStorageCommitter, StorageCommitter};
 use crate::transfer::receiver::{ReceiverCallbacks, TransferServer};
 use crate::transfer::sender::{
-    collect_send_sources, send_transfer_with_cancel, ProgressReporter, SendSource,
+    collect_send_sources, send_transfer_with_id_and_cancel, ProgressReporter, SendSource,
 };
 use crate::transfer::stream_io::{connect_tls, read_control_msg, write_control_msg};
 use anyhow::{anyhow, Result};
@@ -43,9 +43,11 @@ pub enum CoreEvent {
     PairingPinInputRequired {
         session_id: Uuid,
         peer_name: String,
+        error_hint: Option<String>,
     },
     PairingCompleted(TrustedPeer),
     PairingFailed(String),
+    Unpaired,
     DestinationNotConfigured,
     TransferStarted {
         transfer_id: String,
@@ -281,9 +283,50 @@ impl LinkJetEngine {
     }
 
     pub fn unpair(&self) -> Result<()> {
+        let _ = self.cancel_active_transfer();
+        {
+            let mut pending = self.pending_pairs.lock().unwrap();
+            pending.clear();
+        }
+        if let Some(ref srv) = *self.server.lock().unwrap() {
+            srv.clear_pairing_state();
+        }
+        {
+            let mut cfg = self.app_cfg.lock().unwrap();
+            cfg.trusted_peer = None;
+            self.cfg_store.save(&cfg)?;
+        }
+        self.sink.on_event(CoreEvent::Unpaired);
+        Ok(())
+    }
+
+    pub fn cancel_pairing(&self, session_id: Uuid) {
+        let removed = self.pending_pairs.lock().unwrap().remove(&session_id);
+        drop(removed);
+    }
+
+    pub fn clear_transfer_history(&self) -> Result<()> {
         let mut cfg = self.app_cfg.lock().unwrap();
-        cfg.trusted_peer = None;
+        cfg.recent_transfers.clear();
         self.cfg_store.save(&cfg)
+    }
+
+    pub fn set_device_name(&self, name: String) -> Result<()> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("Device name cannot be empty"));
+        }
+        let mut cfg = self.app_cfg.lock().unwrap();
+        cfg.device_name = trimmed.to_string();
+        self.cfg_store.save(&cfg)
+    }
+
+    pub fn get_paired_peer(&self) -> Option<TrustedPeer> {
+        self.app_cfg.lock().unwrap().trusted_peer.clone()
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.server.lock().unwrap().is_some()
     }
 
     pub fn start_pairing(&self, peer_id: Uuid) -> Result<()> {
@@ -305,9 +348,12 @@ impl LinkJetEngine {
         self.rt.spawn(async move {
             let res: Result<()> = async {
                 let addr = SocketAddr::new(peer.ip, peer.tcp_port);
-                let (mut tls, fp) =
-                    connect_tls(addr, client_tls, Some(peer.cert_fingerprint), false, hooks.as_ref())
-                        .await?;
+                let (mut tls, fp) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    connect_tls(addr, client_tls, Some(peer.cert_fingerprint), false, hooks.as_ref()),
+                )
+                .await
+                .map_err(|_| anyhow!("connection timed out while pairing"))??;
                 tls.write_all(&[STREAM_ROLE_CONTROL]).await?;
                 tls.flush().await?;
 
@@ -324,13 +370,36 @@ impl LinkJetEngine {
                 )
                 .await?;
 
-                let challenge = match read_control_msg(&mut tls).await? {
+                let challenge = match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    read_control_msg(&mut tls),
+                )
+                .await
+                .map_err(|_| anyhow!("timed out waiting for pairing challenge"))??
+                {
                     ControlMsg::PairChallenge(c) => c,
                     other => return Err(anyhow!("unexpected pair reply: {other:?}")),
                 };
 
+                struct PendingGuard {
+                    map: Arc<Mutex<HashMap<Uuid, PendingOutgoingPair>>>,
+                    session_id: Uuid,
+                }
+                impl Drop for PendingGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.map.lock() {
+                            g.remove(&self.session_id);
+                        }
+                    }
+                }
+                let _guard = PendingGuard {
+                    map: pending_pairs.clone(),
+                    session_id: challenge.session_id,
+                };
+
                 let mut accepted = false;
-                for _attempt in 0..PAIR_MAX_ATTEMPTS {
+                let mut error_hint: Option<String> = None;
+                for attempt in 0..PAIR_MAX_ATTEMPTS {
                     let (pin_tx, pin_rx) = tokio::sync::oneshot::channel();
                     pending_pairs.lock().unwrap().insert(
                         challenge.session_id,
@@ -344,11 +413,13 @@ impl LinkJetEngine {
                     sink.on_event(CoreEvent::PairingPinInputRequired {
                         session_id: challenge.session_id,
                         peer_name: peer.device_name.clone(),
+                        error_hint: error_hint.take(),
                     });
 
                     let pin = tokio::time::timeout(Duration::from_secs(120), pin_rx)
                         .await
-                        .map_err(|_| anyhow!("pairing PIN entry timed out"))??;
+                        .map_err(|_| anyhow!("pairing PIN entry timed out"))?
+                        .map_err(|_| anyhow!("Pairing cancelled"))?;
 
                     let proof = compute_pin_proof(
                         &pin,
@@ -366,7 +437,10 @@ impl LinkJetEngine {
                     )
                     .await?;
 
-                    match read_control_msg(&mut tls).await? {
+                    match tokio::time::timeout(Duration::from_secs(15), read_control_msg(&mut tls))
+                        .await
+                        .map_err(|_| anyhow!("timed out waiting for pairing verification"))??
+                    {
                         ControlMsg::PairResult(r) if r.accepted => {
                             let trusted = TrustedPeer {
                                 device_id: peer.device_id,
@@ -384,10 +458,20 @@ impl LinkJetEngine {
                         }
                         ControlMsg::PairResult(r) => {
                             let msg = r.reason.unwrap_or_else(|| "PIN rejected".to_string());
-                            if msg.contains("locked") || msg.contains("Already paired") || msg.contains("mismatch") {
+                            if msg.contains("locked")
+                                || msg.contains("Already paired")
+                                || msg.contains("mismatch")
+                                || msg.contains("No pairing")
+                                || msg.contains("no active")
+                            {
                                 return Err(anyhow!(msg));
                             }
-                            // Invalid PIN attempt: allow user to retry within PAIR_MAX_ATTEMPTS
+                            let left = PAIR_MAX_ATTEMPTS.saturating_sub(attempt + 1);
+                            error_hint = Some(if left > 0 {
+                                format!("{msg} ({left} tries left)")
+                            } else {
+                                msg
+                            });
                         }
                         other => return Err(anyhow!("unexpected pair result: {other:?}")),
                     }
@@ -445,13 +529,9 @@ impl LinkJetEngine {
             .as_ref()
             .map(|s| s.active_transfers_handle());
         if let Some(at) = active_map {
-            if !tokio::runtime::Handle::try_current().is_ok() {
-                let cancelled_in = self.rt.block_on(async move {
-                    let map = at.lock().await;
-                    TransferServer::cancel_in_map(&map)
-                });
-                any = any || cancelled_in;
-            }
+            let map = at.lock().unwrap();
+            let cancelled_in = TransferServer::cancel_in_map(&map);
+            any = any || cancelled_in;
         }
         any
     }
@@ -468,7 +548,10 @@ impl LinkJetEngine {
 
         // Wait briefly (< 1s) if peer isn't in cache yet right after hotspot connect
         let mut peer = None;
-        for _ in 0..10 {
+        for attempt in 0..35 {
+            if attempt > 0 && attempt % 10 == 0 {
+                self.trigger_discovery();
+            }
             if let Some(found) = self
                 .get_discovered_peers()
                 .into_iter()
@@ -514,17 +597,23 @@ impl LinkJetEngine {
             first_name
         };
 
+        let mut transfer_id = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut transfer_id);
+        let tid_hex = hex::encode(transfer_id);
+
         let rep = Arc::new(EngineProgressBridge {
             sink: self.sink.clone(),
+            highest_done: std::sync::atomic::AtomicU64::new(0),
         });
         self.sink.on_event(CoreEvent::TransferStarted {
-            transfer_id: String::new(),
+            transfer_id: tid_hex.clone(),
             total_bytes,
             outgoing: true,
         });
         let (cancel_tx, cancel_rx) = watch::channel(false);
         *self.active_outgoing_cancel.lock().unwrap() = Some(cancel_tx);
-        let send_res = send_transfer_with_cancel(
+        let send_res = send_transfer_with_id_and_cancel(
+            transfer_id,
             peer_addr,
             trusted.cert_fingerprint,
             self.client_tls.clone(),
@@ -539,9 +628,9 @@ impl LinkJetEngine {
         let tid = match send_res {
             Ok(id) => id,
             Err(e) => {
-                if e.to_string().to_lowercase().contains("cancel") {
+                if e.to_string().starts_with("Transfer cancelled") {
                     self.sink.on_event(CoreEvent::TransferCancelled {
-                        transfer_id: String::new(),
+                        transfer_id: tid_hex,
                         outgoing: true,
                     });
                     return Ok(());
@@ -595,12 +684,24 @@ impl ReceiverCallbacks for EngineReceiverBridge {
         });
     }
 
+    fn on_pairing_failed(&self, reason: String) {
+        self.sink.on_event(CoreEvent::PairingFailed(reason));
+    }
+
     fn on_peer_paired(&self, peer: TrustedPeer) {
         self.sink.on_event(CoreEvent::PairingCompleted(peer));
     }
 
     fn on_destination_missing(&self) {
         self.sink.on_event(CoreEvent::DestinationNotConfigured);
+    }
+
+    fn on_transfer_started(&self, transfer_id: [u8; 16], total_bytes: u64) {
+        self.sink.on_event(CoreEvent::TransferStarted {
+            transfer_id: hex::encode(transfer_id),
+            total_bytes,
+            outgoing: false,
+        });
     }
 
     fn on_transfer_progress(&self, transfer_id: [u8; 16], done: u64, total: u64, bps: f64) {
@@ -634,14 +735,25 @@ impl ReceiverCallbacks for EngineReceiverBridge {
             outgoing: false,
         });
     }
+
+    fn on_transfer_error(&self, msg: String) {
+        self.sink.on_event(CoreEvent::TransferError(msg));
+    }
 }
 
 struct EngineProgressBridge {
     sink: Arc<dyn CoreEventSink>,
+    highest_done: std::sync::atomic::AtomicU64,
 }
 
 impl ProgressReporter for EngineProgressBridge {
     fn on_progress(&self, transfer_id: [u8; 16], bytes_sent: u64, total_bytes: u64, bps: f64) {
+        let prev = self
+            .highest_done
+            .fetch_max(bytes_sent, std::sync::atomic::Ordering::AcqRel);
+        if bytes_sent < prev {
+            return;
+        }
         self.sink.on_event(CoreEvent::TransferProgress {
             transfer_id: hex::encode(transfer_id),
             bytes_done: bytes_sent,

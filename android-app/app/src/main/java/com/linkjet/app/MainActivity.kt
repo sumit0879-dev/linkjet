@@ -1,12 +1,18 @@
 package com.linkjet.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -21,28 +27,43 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -50,6 +71,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -61,61 +83,134 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.linkjet.app.service.LinkJetForegroundService
-import com.linkjet.app.update.AppUpdater
-import com.linkjet.app.update.ReleaseUpdate
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import uniffi.linkjet_core.FfiTransferRecord
 
-private val BgDark = Color(0xFF0A0E1C)
-private val CardDark = Color(0xFF121930)
-private val CardBorder = Color(0xFF2C3A66)
-private val CyanAccent = Color(0xFF00E5FF)
-private val VioletAccent = Color(0xFF8A4FFF)
-private val EmeraldAccent = Color(0xFF00E676)
-private val CoralAccent = Color(0xFFFF526C)
-private val AmberAccent = Color(0xFFFFB340)
-private val MutedText = Color(0xFF9AA8CC)
+private enum class DashboardTab(val label: String, val icon: ImageVector) {
+    TRANSFER("Transfer", Icons.Rounded.SwapHoriz),
+    HISTORY("History", Icons.Rounded.History),
+    SETTINGS("Settings", Icons.Rounded.Settings)
+}
 
-private val LinkJetColorScheme = darkColorScheme(
-    primary = CyanAccent,
-    secondary = VioletAccent,
-    background = BgDark,
-    surface = CardDark,
-    onPrimary = Color(0xFF0A0E1C),
-    onBackground = Color.White,
-    onSurface = Color.White
+private data class AppPalette(
+    val bg: Color,
+    val surface: Color,
+    val surfaceAlt: Color,
+    val border: Color,
+    val accent: Color,
+    val accentSecondary: Color,
+    val textPrimary: Color,
+    val textMuted: Color,
+    val success: Color,
+    val danger: Color,
+    val warning: Color,
+    val accentText: Color,
+    val isLight: Boolean
 )
 
-private sealed interface UpdateUiState {
-    data object Idle : UpdateUiState
-    data object Checking : UpdateUiState
-    data object UpToDate : UpdateUiState
-    data class Available(val release: ReleaseUpdate) : UpdateUiState
-    data class Downloading(val progress: Float) : UpdateUiState
-    data class Error(val message: String) : UpdateUiState
+private fun paletteFor(themeId: ThemeId): AppPalette = when (themeId) {
+    ThemeId.MIDNIGHT_JET -> AppPalette(
+        bg = Color(0xFF090D16),
+        surface = Color(0xFF111827),
+        surfaceAlt = Color(0xFF182238),
+        border = Color(0xFF263452),
+        accent = Color(0xFF38BDF8),
+        accentSecondary = Color(0xFF818CF8),
+        textPrimary = Color(0xFFF8FAFC),
+        textMuted = Color(0xFF94A3B8),
+        success = Color(0xFF34D399),
+        danger = Color(0xFFFB7185),
+        warning = Color(0xFFFBBF24),
+        accentText = Color(0xFF090D16),
+        isLight = false
+    )
+
+    ThemeId.SOLAR_AMBER -> AppPalette(
+        bg = Color(0xFF0D0B0A),
+        surface = Color(0xFF181411),
+        surfaceAlt = Color(0xFF221C18),
+        border = Color(0xFF3C3028),
+        accent = Color(0xFFF59E0B),
+        accentSecondary = Color(0xFFFB923C),
+        textPrimary = Color(0xFFFAF7F2),
+        textMuted = Color(0xFFA8A29E),
+        success = Color(0xFF4ADE80),
+        danger = Color(0xFFF43F5E),
+        warning = Color(0xFFFACC15),
+        accentText = Color(0xFF100C08),
+        isLight = false
+    )
+
+    ThemeId.EMERALD_PULSE -> AppPalette(
+        bg = Color(0xFF07110E),
+        surface = Color(0xFF0D1E19),
+        surfaceAlt = Color(0xFF122A23),
+        border = Color(0xFF1E4237),
+        accent = Color(0xFF10B981),
+        accentSecondary = Color(0xFF2DD4BF),
+        textPrimary = Color(0xFFF0FDF8),
+        textMuted = Color(0xFF94B8AC),
+        success = Color(0xFF34D399),
+        danger = Color(0xFFFB7185),
+        warning = Color(0xFFFBBF24),
+        accentText = Color(0xFF07110E),
+        isLight = false
+    )
+
+    ThemeId.CRIMSON_VELOCITY -> AppPalette(
+        bg = Color(0xFF0F090D),
+        surface = Color(0xFF1B1017),
+        surfaceAlt = Color(0xFF271621),
+        border = Color(0xFF452639),
+        accent = Color(0xFFF43F5E),
+        accentSecondary = Color(0xFFFB7185),
+        textPrimary = Color(0xFFFDF2F5),
+        textMuted = Color(0xFFBA9CA8),
+        success = Color(0xFF34D399),
+        danger = Color(0xFFEF4444),
+        warning = Color(0xFFFBBF24),
+        accentText = Color.White,
+        isLight = false
+    )
+
+    ThemeId.DAYLIGHT_CRISP -> AppPalette(
+        bg = Color(0xFFF3F6FB),
+        surface = Color(0xFFFFFFFF),
+        surfaceAlt = Color(0xFFEDF2FA),
+        border = Color(0xFFD6DEEB),
+        accent = Color(0xFF2563EB),
+        accentSecondary = Color(0xFF4F46E5),
+        textPrimary = Color(0xFF0F172A),
+        textMuted = Color(0xFF64748B),
+        success = Color(0xFF10B981),
+        danger = Color(0xFFE11D48),
+        warning = Color(0xFFD97706),
+        accentText = Color.White,
+        isLight = true
+    )
 }
 
 class MainActivity : ComponentActivity() {
@@ -123,35 +218,85 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as LinkJetApp
-        LinkJetForegroundService.start(this)
+        if (savedInstanceState == null && app.uiState.value.listenerWantedByUser) {
+            LinkJetForegroundService.start(this)
+        }
 
         setContent {
-            MaterialTheme(colorScheme = LinkJetColorScheme) {
-                LinkJetDashboard(app)
+            val state by app.uiState.collectAsState()
+            val palette = paletteFor(state.themeId)
+
+            LaunchedEffect(palette.isLight) {
+                if (palette.isLight) {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.light(
+                            AndroidColor.TRANSPARENT,
+                            AndroidColor.TRANSPARENT
+                        ),
+                        navigationBarStyle = SystemBarStyle.light(
+                            AndroidColor.TRANSPARENT,
+                            AndroidColor.TRANSPARENT
+                        )
+                    )
+                } else {
+                    enableEdgeToEdge(
+                        statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+                        navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    )
+                }
+            }
+
+            val scheme = if (palette.isLight) {
+                lightColorScheme(
+                    primary = palette.accent,
+                    secondary = palette.accentSecondary,
+                    background = palette.bg,
+                    surface = palette.surface,
+                    onPrimary = palette.accentText,
+                    onBackground = palette.textPrimary,
+                    onSurface = palette.textPrimary
+                )
+            } else {
+                darkColorScheme(
+                    primary = palette.accent,
+                    secondary = palette.accentSecondary,
+                    background = palette.bg,
+                    surface = palette.surface,
+                    onPrimary = palette.accentText,
+                    onBackground = palette.textPrimary,
+                    onSurface = palette.textPrimary
+                )
+            }
+
+            MaterialTheme(colorScheme = scheme) {
+                LinkJetDashboard(app, state, palette)
             }
         }
     }
 }
 
 @Composable
-private fun LinkJetDashboard(app: LinkJetApp) {
-    val state by app.uiState.collectAsState()
-    val scope = rememberCoroutineScope()
-    var updateUi by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+private fun LinkJetDashboard(
+    app: LinkJetApp,
+    state: LinkJetUiState,
+    p: AppPalette
+) {
+    val context = LocalContext.current
+    var activeTab by remember { mutableStateOf(DashboardTab.TRANSFER) }
+    var confirmUnpair by remember { mutableStateOf(false) }
+    var notifDenied by remember { mutableStateOf(false) }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { }
+    ) { granted ->
+        notifDenied = !granted
+    }
 
     val saveFolderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                app.storageBridge.setSaveTreeUri(uri)
-                app.engine.setSaveDir(uri.toString())
-                app.refreshStateFromEngine()
-            }.onFailure { app.showErrorBanner("Folder error: ${it.message}") }
+            app.setSaveFolderUri(uri)
         }
     }
 
@@ -159,18 +304,7 @@ private fun LinkJetDashboard(app: LinkJetApp) {
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val items = app.storageBridge.openOutgoingFdItems(uris)
-                    if (items.isNotEmpty()) {
-                        app.engine.sendFdItems(items)
-                    }
-                }.onFailure { err ->
-                    withContext(Dispatchers.Main) {
-                        app.showErrorBanner("Send files failed: ${err.message}")
-                    }
-                }
-            }
+            app.sendFiles(uris)
         }
     }
 
@@ -178,19 +312,7 @@ private fun LinkJetDashboard(app: LinkJetApp) {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val items = app.storageBridge.openOutgoingFolderTree(uri)
-                    if (items.isEmpty()) {
-                        throw IllegalStateException("Selected folder contains no files")
-                    }
-                    app.engine.sendFdItems(items)
-                }.onFailure { err ->
-                    withContext(Dispatchers.Main) {
-                        app.showErrorBanner("Send folder failed: ${err.message}")
-                    }
-                }
-            }
+            app.sendFolder(uri)
         }
     }
 
@@ -204,53 +326,105 @@ private fun LinkJetDashboard(app: LinkJetApp) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        app.refreshStateFromEngine()
-
-        // Background auto-check for latest GitHub release
-        withContext(Dispatchers.IO) {
-            runCatching { AppUpdater.checkLatestRelease() }.onSuccess { rel ->
-                if (rel != null) {
-                    updateUi = UpdateUiState.Available(rel)
-                }
-            }
-        }
+        app.refreshStateFromEngineAsync()
+        app.checkUpdates()
     }
 
+    // Overlays
     state.pinPrompt?.let { prompt ->
         PinDialog(
+            p = p,
             prompt = prompt,
-            onDismiss = { app.dismissPinPrompt() },
-            onSubmit = { pin ->
-                runCatching {
-                    app.engine.submitPairPin(prompt.sessionId, pin)
-                }.onFailure { app.showErrorBanner("Pairing error: ${it.message}") }
-                app.dismissPinPrompt()
+            onDismiss = {
+                if (prompt.displayPin != null) {
+                    app.dismissPinPrompt()
+                } else {
+                    app.cancelPairing(prompt.sessionId)
+                }
+            },
+            onSubmit = { pin -> app.submitPin(prompt.sessionId, pin) }
+        )
+    }
+
+    if (confirmUnpair) {
+        val peerName = state.pairedPeer?.deviceName ?: "this device"
+        AlertDialog(
+            containerColor = p.surface,
+            titleContentColor = p.textPrimary,
+            textContentColor = p.textMuted,
+            onDismissRequest = { confirmUnpair = false },
+            title = { Text("Unpair from $peerName?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("Active transfers will stop, and a 4-digit PIN will be required to reconnect.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmUnpair = false
+                        app.unpair()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = p.danger)
+                ) {
+                    Text("Unpair now", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnpair = false }) {
+                    Text("Keep paired", color = p.textMuted)
+                }
             }
         )
     }
 
-    Scaffold(containerColor = BgDark) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // Animated Gradient Header + Radar Orb + Listener Switch
-            item {
-                AnimatedHeaderCard(
+    if (state.showWhatsNew) {
+        WhatsNewDialog(
+            p = p,
+            notes = state.whatsNewNotes,
+            onDismiss = { app.dismissWhatsNew() }
+        )
+    }
+
+    Scaffold(
+        containerColor = p.bg,
+        topBar = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            ) {
+                TopHeaderBar(
+                    p = p,
                     isListening = state.isListening,
                     isOnline = state.pairedPeer?.online == true,
+                    peerName = state.pairedPeer?.deviceName,
                     isTransferring = state.activeTransfer != null,
                     onToggleListener = { enabled ->
+                        app.setUserWantedListener(enabled)
                         if (enabled) LinkJetForegroundService.start(app)
                         else LinkJetForegroundService.stop(app)
                     }
                 )
             }
-
-            // Status Banner
+        },
+        bottomBar = {
+            BottomTabBar(
+                p = p,
+                activeTab = activeTab,
+                historyCount = state.recentTransfers.size,
+                hasUpdate = state.updateUi is UpdateUiState.Available,
+                onSelect = { activeTab = it }
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp)
+        ) {
             item {
                 AnimatedVisibility(
                     visible = state.statusBanner != null,
@@ -258,249 +432,496 @@ private fun LinkJetDashboard(app: LinkJetApp) {
                     exit = fadeOut()
                 ) {
                     state.statusBanner?.let { banner ->
-                        val isErr = banner.contains("error", ignoreCase = true) ||
-                            banner.contains("failed", ignoreCase = true) ||
-                            banner.contains("Pick a Save", ignoreCase = true)
-                        val accent = if (isErr) CoralAccent else EmeraldAccent
+                        val tint = if (state.statusIsError) p.danger else p.success
                         Card(
-                            colors = CardDefaults.cardColors(containerColor = accent.copy(alpha = 0.14f)),
-                            border = BorderStroke(1.dp, accent),
-                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = tint.copy(alpha = 0.14f)),
+                            border = BorderStroke(1.dp, tint),
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    banner,
+                                    color = p.textPrimary,
+                                    modifier = Modifier.weight(1f),
+                                    fontSize = 13.sp
+                                )
+                                TextButton(onClick = { app.clearBanner() }) {
+                                    Text("OK", color = tint, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            when (activeTab) {
+                DashboardTab.TRANSFER -> {
+                    state.activeTransfer?.let { tr ->
+                        item {
+                            ActiveTransferCard(
+                                p = p,
+                                transfer = tr,
+                                onCancel = { app.cancelActiveTransfer() }
+                            )
+                        }
+                    }
+
+                    // Connection Stage
+                    item {
+                        StyledCard(p) {
+                            val peer = state.pairedPeer
+                            if (peer != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Paired Device", color = p.textMuted, fontSize = 12.sp)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            peer.deviceName,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp,
+                                            color = p.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (peer.online) {
+                                                "${peer.platform} • Online at ${peer.ip}"
+                                            } else {
+                                                "${peer.platform} • Waiting for Hotspot or Wi-Fi"
+                                            },
+                                            color = if (peer.online) p.success else p.warning,
+                                            fontSize = 12.5.sp
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Button(
+                                            onClick = { confirmUnpair = true },
+                                            colors = ButtonDefaults.buttonColors(containerColor = p.danger),
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                                        ) {
+                                            Text("Unpair", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                        }
+                                        if (!peer.online) {
+                                            Spacer(Modifier.height(4.dp))
+                                            TextButton(
+                                                onClick = { app.triggerDiscovery() },
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                            ) {
+                                                Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Scan LAN", color = p.accent, fontSize = 12.sp)
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Nearby Devices",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 16.sp,
+                                        color = p.textPrimary
+                                    )
+                                    TextButton(onClick = { app.triggerDiscovery() }) {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Scan LAN", color = p.accent, fontSize = 12.5.sp)
+                                    }
+                                }
+                                if (state.discoveredPeers.isEmpty()) {
+                                    Text(
+                                        "Connect your phone and Windows laptop to the same Hotspot or Wi-Fi to detect automatically.",
+                                        color = p.textMuted,
+                                        fontSize = 12.5.sp
+                                    )
+                                } else {
+                                    Spacer(Modifier.height(8.dp))
+                                    state.discoveredPeers.forEach { d ->
+                                        Spacer(Modifier.height(6.dp))
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(p.surfaceAlt)
+                                                .border(1.dp, p.border, RoundedCornerShape(12.dp))
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    d.deviceName,
+                                                    color = p.textPrimary,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    "${d.platform} at ${d.ip}",
+                                                    color = p.textMuted,
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                            Button(
+                                                onClick = { app.startPairing(d.deviceId) },
+                                                colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                                            ) {
+                                                Text("Pair", color = p.accentText, fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Quick Send Card
+                    item {
+                        StyledCard(p) {
+                            val canSend = state.pairedPeer != null && !state.preparingSend
+                            Text(
+                                "Send Files or Folders",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                color = p.textPrimary
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (state.pairedPeer != null) {
+                                    "Transfer directly over LAN or use Android's Share Sheet anytime."
+                                } else {
+                                    "Pair your Windows laptop above first to start transferring."
+                                },
+                                color = p.textMuted,
+                                fontSize = 12.5.sp
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            if (state.preparingSend) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = p.accent,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Preparing files...", color = p.accent, fontSize = 13.sp)
+                                }
+                                Spacer(Modifier.height(10.dp))
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    enabled = canSend,
+                                    onClick = { sendFilesPicker.launch(arrayOf("*/*")) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = p.accentText, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "Send files",
+                                        color = p.accentText,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    enabled = canSend,
+                                    onClick = { sendFolderPicker.launch(null) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = p.accentSecondary),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "Send folder",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact Save Destination Strip
+                    item {
+                        StyledCard(p) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Incoming Save Location", color = p.textMuted, fontSize = 12.sp)
+                                    Spacer(Modifier.height(2.dp))
+                                    val destText = when {
+                                        !state.destinationConfigured && state.saveFolderLabel != null ->
+                                            "Permission expired — re-select ${state.saveFolderLabel}"
+                                        state.saveFolderLabel != null && state.useSubfolder ->
+                                            "${state.saveFolderLabel}/LinkJet"
+                                        state.saveFolderLabel != null ->
+                                            state.saveFolderLabel
+                                        else -> "Not selected yet (required to receive)"
+                                    }
+                                    Text(
+                                        destText,
+                                        color = if (state.destinationConfigured) p.textPrimary else p.warning,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = { saveFolderPicker.launch(null) },
+                                    border = BorderStroke(1.dp, p.border),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Change", color = p.accent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                DashboardTab.HISTORY -> {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Transfer History (${state.recentTransfers.size})",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 17.sp,
+                                color = p.textPrimary
+                            )
+                            if (state.recentTransfers.isNotEmpty()) {
+                                Button(
+                                    onClick = { app.clearHistory() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = p.danger),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Clear history", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.recentTransfers.isEmpty()) {
+                        item {
+                            StyledCard(p) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 18.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        "No transfers recorded yet",
+                                        color = p.textPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "Completed file and folder transfers will appear here.",
+                                        color = p.textMuted,
+                                        fontSize = 12.5.sp
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        itemsIndexed(
+                            items = state.recentTransfers,
+                            key = { idx, r -> "${idx}_${r.id}_${r.fileName}" }
+                        ) { _, rec ->
+                            RecentTransferRow(p, rec)
+                        }
+                    }
+                }
+
+                DashboardTab.SETTINGS -> {
+                    // Theme Selector
+                    item {
+                        StyledCard(p) {
+                            Text(
+                                "Appearance & Theme",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                color = p.textPrimary
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Device on LAN: ${state.deviceName}",
+                                color = p.textMuted,
+                                fontSize = 12.5.sp
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(ThemeId.entries, key = { it.id }) { theme ->
+                                    val selected = state.themeId == theme
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (selected) p.surfaceAlt else p.bg)
+                                            .border(
+                                                width = if (selected) 2.dp else 1.dp,
+                                                color = if (selected) p.accent else p.border,
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                            .clickable { app.setTheme(theme) }
+                                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(theme.swatchColor))
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            theme.label,
+                                            color = p.textPrimary,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            fontSize = 13.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Storage Card
+                    item {
+                        StyledCard(p) {
+                            Text(
+                                "Storage & Subfolder",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                color = p.textPrimary
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = state.saveFolderLabel?.let {
+                                    if (state.destinationConfigured) "Save Folder: $it"
+                                    else "Permission expired for $it — please pick again"
+                                } ?: "Not selected yet",
+                                color = if (state.destinationConfigured) p.textMuted else p.warning,
+                                fontSize = 13.sp
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Button(
+                                onClick = { saveFolderPicker.launch(null) },
+                                colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = p.accentText, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Choose save folder", color = p.accentText, fontWeight = FontWeight.Bold)
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(banner, color = Color.White, modifier = Modifier.weight(1f), fontSize = 13.sp)
-                                TextButton(onClick = { app.clearBanner() }) {
-                                    Text("OK", color = accent, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Live Transfer Progress Card with Cancel Button
-            state.activeTransfer?.let { tr ->
-                item {
-                    ActiveTransferCard(
-                        transfer = tr,
-                        onCancel = {
-                            scope.launch(Dispatchers.IO) {
-                                runCatching { app.engine.cancelTransfer() }
-                            }
-                        }
-                    )
-                }
-            }
-
-            // Paired Laptop Card
-            item {
-                StyledCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Paired Laptop", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                        TextButton(onClick = { runCatching { app.engine.triggerDiscovery() } }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = CyanAccent, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Scan", color = CyanAccent)
-                        }
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    val paired = state.pairedPeer
-                    if (paired != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(paired.deviceName, color = CyanAccent, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                            Spacer(Modifier.width(8.dp))
-                            val pillColor = if (paired.online) EmeraldAccent else AmberAccent
-                            Text(
-                                text = if (paired.online) "● Online (${paired.ip})" else "○ Offline",
-                                color = pillColor,
-                                fontSize = 13.sp
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        OutlinedButton(
-                            onClick = {
-                                runCatching {
-                                    app.engine.unpair()
-                                    app.refreshStateFromEngine()
-                                }.onFailure { app.showErrorBanner("Unpair error: ${it.message}") }
-                            },
-                            border = BorderStroke(1.dp, CoralAccent),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Unpair Laptop", color = CoralAccent)
-                        }
-                    } else {
-                        val candidate = state.discoveredPeers.firstOrNull()
-                        if (candidate != null) {
-                            Text("Found on LAN: ${candidate.deviceName} (${candidate.ip})", color = CyanAccent, fontSize = 14.sp)
-                            Spacer(Modifier.height(10.dp))
-                            Button(
-                                onClick = {
-                                    runCatching { app.engine.startPairing(candidate.deviceId) }
-                                        .onFailure { app.showErrorBanner("Pairing error: ${it.message}") }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = VioletAccent),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Text("Pair with 4-Digit PIN", color = Color.White, fontWeight = FontWeight.Bold)
-                            }
-                        } else {
-                            Text(
-                                "Connect Phone or Laptop Hotspot and open LinkJet on Windows.",
-                                color = MutedText,
-                                fontSize = 13.sp
-                            )
-                        }
-                    }
-                }
-            }
-
-            // In-App Quick Send Card (Files & Full Folders)
-            item {
-                StyledCard {
-                    Text("Quick Share to Laptop", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "Send files or entire folders right here, or use Share Sheet from any app.",
-                        color = MutedText,
-                        fontSize = 12.5.sp
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Button(
-                            onClick = { sendFilesPicker.launch(arrayOf("*/*")) },
-                            enabled = state.pairedPeer != null,
-                            colors = ButtonDefaults.buttonColors(containerColor = CyanAccent),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = BgDark, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Send Files", color = BgDark, fontWeight = FontWeight.Bold)
-                        }
-                        Button(
-                            onClick = { sendFolderPicker.launch(null) },
-                            enabled = state.pairedPeer != null,
-                            colors = ButtonDefaults.buttonColors(containerColor = VioletAccent),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Send Folder", color = Color.White, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-
-            // Save Location & Subfolder Toggle
-            item {
-                StyledCard {
-                    Text("Save Location", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = state.saveFolderLabel ?: "Not selected yet (required to receive files)",
-                        color = if (state.saveFolderLabel != null) CyanAccent else AmberAccent,
-                        fontSize = 13.5.sp
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = { saveFolderPicker.launch(null) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF23325E)),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = CyanAccent, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            if (state.saveFolderLabel == null) "Select Save Folder" else "Change Folder",
-                            color = Color.White
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Save inside \"LinkJet\" subfolder", color = Color.White, fontSize = 14.sp)
-                        Switch(
-                            checked = state.useSubfolder,
-                            onCheckedChange = { enabled ->
-                                runCatching {
-                                    app.engine.setUseSubfolder(enabled)
-                                    app.refreshStateFromEngine()
-                                }.onFailure { app.showErrorBanner("Settings error: ${it.message}") }
-                            },
-                            colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = CyanAccent)
-                        )
-                    }
-                }
-            }
-
-            // In-App GitHub Release Updater Card
-            item {
-                UpdateCard(
-                    updateUi = updateUi,
-                    onCheck = {
-                        updateUi = UpdateUiState.Checking
-                        scope.launch(Dispatchers.IO) {
-                            val res = runCatching { AppUpdater.checkLatestRelease() }
-                            withContext(Dispatchers.Main) {
-                                updateUi = res.fold(
-                                    onSuccess = { rel -> if (rel != null) UpdateUiState.Available(rel) else UpdateUiState.UpToDate },
-                                    onFailure = { err -> UpdateUiState.Error(err.message ?: "Update check failed") }
+                                Text(
+                                    "Save inside \"LinkJet\" subfolder",
+                                    color = p.textPrimary,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(
+                                    checked = state.useSubfolder,
+                                    onCheckedChange = { app.setUseSubfolder(it) },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = p.accentText,
+                                        checkedTrackColor = p.accent
+                                    )
                                 )
                             }
                         }
-                    },
-                    onInstall = { url ->
-                        updateUi = UpdateUiState.Downloading(0f)
-                        scope.launch(Dispatchers.IO) {
-                            runCatching {
-                                AppUpdater.downloadAndPromptInstall(app, url) { p ->
-                                    scope.launch(Dispatchers.Main) {
-                                        updateUi = UpdateUiState.Downloading(p)
-                                    }
-                                }
-                            }.onFailure { err ->
-                                withContext(Dispatchers.Main) {
-                                    updateUi = UpdateUiState.Error(err.message ?: "Download failed")
+                    }
+
+                    // Notification Warning (if user denied)
+                    if (notifDenied && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        item {
+                            StyledCard(p) {
+                                Text(
+                                    "Notifications Disabled",
+                                    fontWeight = FontWeight.Bold,
+                                    color = p.warning,
+                                    fontSize = 15.sp
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Allow notifications so LinkJet can show incoming Pairing PINs and file alerts when the screen is off.",
+                                    color = p.textMuted,
+                                    fontSize = 12.5.sp
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        val i = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                        }
+                                        context.startActivity(i)
+                                    },
+                                    border = BorderStroke(1.dp, p.warning)
+                                ) {
+                                    Text("Open Notification Settings", color = p.warning)
                                 }
                             }
                         }
                     }
-                )
-            }
 
-            // Recent Transfers
-            item {
-                Text("Recent Transfers", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-            }
-            if (state.recentTransfers.isEmpty()) {
-                item {
-                    Text(
-                        "No transfers yet. Send files or folders above, or use Android Share Sheet.",
-                        color = MutedText,
-                        fontSize = 13.sp
-                    )
-                }
-            } else {
-                items(state.recentTransfers) { rec ->
-                    RecentTransferRow(rec)
+                    // Updates & About
+                    item {
+                        UpdateCard(
+                            p = p,
+                            updateUi = state.updateUi,
+                            onCheck = { app.checkUpdates() },
+                            onWhatsNew = { app.openWhatsNew() },
+                            onInstall = { url -> app.downloadAndInstallUpdate(context, url) }
+                        )
+                    }
                 }
             }
         }
@@ -508,10 +929,10 @@ private fun LinkJetDashboard(app: LinkJetApp) {
 }
 
 @Composable
-private fun StyledCard(content: @Composable () -> Unit) {
+private fun StyledCard(p: AppPalette, content: @Composable () -> Unit) {
     Card(
-        colors = CardDefaults.cardColors(containerColor = CardDark),
-        border = BorderStroke(1.dp, CardBorder),
+        colors = CardDefaults.cardColors(containerColor = p.surface),
+        border = BorderStroke(1.dp, p.border),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -522,127 +943,202 @@ private fun StyledCard(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun AnimatedHeaderCard(
+private fun TopHeaderBar(
+    p: AppPalette,
     isListening: Boolean,
     isOnline: Boolean,
+    peerName: String?,
     isTransferring: Boolean,
     onToggleListener: (Boolean) -> Unit
 ) {
-    val infinite = rememberInfiniteTransition(label = "radar")
-    val pulse by infinite.animateFloat(
+    val inf = rememberInfiniteTransition(label = "pulse")
+    val pulse by inf.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1800, easing = LinearEasing),
+            animation = tween(1700, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "pulse"
+        label = "ring"
     )
     val orbColor = when {
-        isTransferring -> VioletAccent
-        isOnline -> EmeraldAccent
-        isListening -> CyanAccent
-        else -> AmberAccent
+        !isListening -> p.textMuted
+        isTransferring -> p.accentSecondary
+        isOnline -> p.success
+        else -> p.accent
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF15224A), Color(0xFF1F1B4D))
-                )
-            )
-            .padding(16.dp)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = p.surface),
+        border = BorderStroke(1.dp, p.border),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Canvas(modifier = Modifier.size(44.dp)) {
-                    val center = Offset(size.width / 2f, size.height / 2f)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(42.dp)
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val c = Offset(size.width / 2f, size.height / 2f)
                     if (isListening) {
-                        for (ring in 0..1) {
-                            val phase = (pulse + ring * 0.5f) % 1f
-                            val radius = 10f + phase * 26f
-                            val alpha = (1f - phase) * 0.65f
-                            drawCircle(
-                                color = orbColor.copy(alpha = alpha),
-                                radius = radius,
-                                center = center,
-                                style = Stroke(width = 3f)
-                            )
-                        }
+                        val radius = 14.dp.toPx() + pulse * 6.dp.toPx()
+                        val alpha = (1f - pulse) * 0.55f
+                        drawCircle(
+                            color = orbColor.copy(alpha = alpha),
+                            radius = radius,
+                            center = c,
+                            style = Stroke(width = 2.dp.toPx())
+                        )
                     }
-                    drawCircle(color = orbColor, radius = 11f, center = center)
+                    drawCircle(color = p.accent, radius = 16.dp.toPx(), center = c)
+                    // Lightning bolt path
+                    val s = size.width
+                    val path = Path().apply {
+                        moveTo(s * 0.56f, s * 0.24f)
+                        lineTo(s * 0.34f, s * 0.54f)
+                        lineTo(s * 0.50f, s * 0.54f)
+                        lineTo(s * 0.44f, s * 0.76f)
+                        lineTo(s * 0.66f, s * 0.46f)
+                        lineTo(s * 0.50f, s * 0.46f)
+                        close()
+                    }
+                    drawPath(path, color = Color.White)
                 }
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text("LinkJet", fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, color = Color.White)
-                    Text(
-                        text = when {
-                            isTransferring -> "Parallel LAN Transfer Active"
-                            isOnline -> "Connected on Local Wi-Fi"
-                            isListening -> "Always-Ready LAN Listener"
-                            else -> "Listener Paused"
-                        },
-                        fontSize = 12.sp,
-                        color = MutedText
-                    )
-                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "LinkJet",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = p.textPrimary
+                )
+                Text(
+                    text = when {
+                        isTransferring -> "LAN transfer active"
+                        isOnline && peerName != null -> "Online • $peerName"
+                        isListening -> "Ready on LAN • v${BuildConfig.VERSION_NAME}"
+                        else -> "Listener paused"
+                    },
+                    fontSize = 12.sp,
+                    color = orbColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             Switch(
                 checked = isListening,
                 onCheckedChange = onToggleListener,
-                colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = CyanAccent)
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = p.accentText,
+                    checkedTrackColor = p.accent
+                )
             )
         }
     }
 }
 
 @Composable
+private fun BottomTabBar(
+    p: AppPalette,
+    activeTab: DashboardTab,
+    historyCount: Int,
+    hasUpdate: Boolean,
+    onSelect: (DashboardTab) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(p.surface)
+            .border(1.dp, p.border)
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DashboardTab.entries.forEach { tab ->
+            val selected = activeTab == tab
+            val badge = when {
+                tab == DashboardTab.HISTORY && historyCount > 0 -> " ($historyCount)"
+                tab == DashboardTab.SETTINGS && hasUpdate -> " •"
+                else -> ""
+            }
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (selected) p.accent else Color.Transparent)
+                    .clickable { onSelect(tab) }
+                    .padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = tab.icon,
+                    contentDescription = tab.label,
+                    tint = if (selected) p.accentText else p.textMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "${tab.label}$badge",
+                    color = if (selected) p.accentText else p.textMuted,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = 13.sp,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ActiveTransferCard(
+    p: AppPalette,
     transfer: ActiveTransferUi,
     onCancel: () -> Unit
 ) {
     val rawPct = if (transfer.totalBytes > 0) {
         (transfer.bytesDone.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
     } else 0f
-    val animPct by animateFloatAsState(targetValue = rawPct, animationSpec = tween(200), label = "pct")
+    val animPct by animateFloatAsState(targetValue = rawPct, animationSpec = tween(180), label = "pct")
     val dirLabel = if (transfer.outgoing) "Sending" else "Receiving"
 
     Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF1A224A)),
-        border = BorderStroke(1.5.dp, VioletAccent),
+        colors = CardDefaults.cardColors(containerColor = p.surfaceAlt),
+        border = BorderStroke(1.5.dp, p.accent),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "$dirLabel • ${String.format("%.1f", transfer.speedMbps)} MB/s",
-                        color = CyanAccent,
+                        "$dirLabel • ${String.format("%.1f", transfer.speedMbps)} MB/s (${(rawPct * 100).toInt()}%)",
+                        color = p.accent,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp
+                        fontSize = 14.5.sp
                     )
                     Text(
                         "${formatBytes(transfer.bytesDone)} / ${formatBytes(transfer.totalBytes)}",
-                        color = MutedText,
+                        color = p.textMuted,
                         fontSize = 12.sp
                     )
                 }
+                Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = onCancel,
-                    colors = ButtonDefaults.buttonColors(containerColor = CoralAccent),
-                    shape = RoundedCornerShape(10.dp)
+                    colors = ButtonDefaults.buttonColors(containerColor = p.danger),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
@@ -652,8 +1148,8 @@ private fun ActiveTransferCard(
             Spacer(Modifier.height(10.dp))
             LinearProgressIndicator(
                 progress = { animPct },
-                color = CyanAccent,
-                trackColor = BgDark,
+                color = p.accent,
+                trackColor = p.bg,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(10.dp)
@@ -665,55 +1161,102 @@ private fun ActiveTransferCard(
 
 @Composable
 private fun UpdateCard(
+    p: AppPalette,
     updateUi: UpdateUiState,
     onCheck: () -> Unit,
+    onWhatsNew: () -> Unit,
     onInstall: (String) -> Unit
 ) {
-    StyledCard {
+    StyledCard(p) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                "App Updates • v${BuildConfig.VERSION_NAME}",
-                fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
-                color = Color.White
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "Updates & About",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = p.textPrimary
+                )
+                Text(
+                    "v${BuildConfig.VERSION_NAME} • Publisher: Sumit Solanki",
+                    fontSize = 12.5.sp,
+                    color = p.textMuted
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             if (updateUi !is UpdateUiState.Checking && updateUi !is UpdateUiState.Downloading) {
-                TextButton(onClick = onCheck) {
-                    Text("Check", color = CyanAccent)
+                Button(
+                    onClick = onCheck,
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Check for updates", color = p.accentText, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 }
+            }
+            OutlinedButton(
+                onClick = onWhatsNew,
+                border = BorderStroke(1.dp, p.border),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("What's New", color = p.textPrimary, fontSize = 13.sp)
             }
         }
 
         when (updateUi) {
             UpdateUiState.Idle -> {}
             UpdateUiState.Checking -> {
-                Text("Checking GitHub Releases...", color = CyanAccent, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Text("Checking GitHub Releases...", color = p.accent, fontSize = 13.sp)
             }
             UpdateUiState.UpToDate -> {
-                Text("You are on the latest release.", color = EmeraldAccent, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Text("LinkJet is on the latest release.", color = p.success, fontSize = 13.sp)
             }
             is UpdateUiState.Error -> {
-                Text(updateUi.message, color = CoralAccent, fontSize = 12.5.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(updateUi.message, color = p.danger, fontSize = 12.5.sp)
             }
             is UpdateUiState.Downloading -> {
-                Text("Downloading APK (${(updateUi.progress * 100).toInt()}%)...", color = CyanAccent, fontSize = 13.sp)
-                Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
-                    progress = { updateUi.progress },
-                    color = EmeraldAccent,
-                    trackColor = BgDark,
-                    modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
-                )
+                Spacer(Modifier.height(8.dp))
+                if (updateUi.progress >= 0f) {
+                    Text(
+                        "Downloading APK (${(updateUi.progress * 100).toInt()}%)...",
+                        color = p.accent,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { updateUi.progress },
+                        color = p.success,
+                        trackColor = p.bg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                } else {
+                    Text("Downloading APK...", color = p.accent, fontSize = 13.sp)
+                    Spacer(Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        color = p.success,
+                        trackColor = p.bg,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
             }
             is UpdateUiState.Available -> {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
-                    "Update Ready: ${updateUi.release.tagName}",
-                    color = EmeraldAccent,
+                    "New Release Ready: ${updateUi.release.tagName}",
+                    color = p.success,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp
                 )
@@ -721,21 +1264,23 @@ private fun UpdateCard(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 140.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(BgDark)
+                        .background(p.surfaceAlt)
+                        .verticalScroll(rememberScrollState())
                         .padding(10.dp)
                 ) {
-                    Text(updateUi.release.changelog, color = MutedText, fontSize = 12.5.sp)
+                    Text(updateUi.release.changelog, color = p.textMuted, fontSize = 12.5.sp)
                 }
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = { onInstall(updateUi.release.apkUrl) },
-                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent),
+                    colors = ButtonDefaults.buttonColors(containerColor = p.success),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = BgDark, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = Color(0xFF090D16), modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Download & Update APK", color = BgDark, fontWeight = FontWeight.Bold)
+                    Text("Download & Update APK", color = Color(0xFF090D16), fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -743,10 +1288,10 @@ private fun UpdateCard(
 }
 
 @Composable
-private fun RecentTransferRow(rec: FfiTransferRecord) {
+private fun RecentTransferRow(p: AppPalette, rec: FfiTransferRecord) {
     Card(
-        colors = CardDefaults.cardColors(containerColor = CardDark),
-        border = BorderStroke(1.dp, CardBorder),
+        colors = CardDefaults.cardColors(containerColor = p.surface),
+        border = BorderStroke(1.dp, p.border),
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -754,63 +1299,94 @@ private fun RecentTransferRow(rec: FfiTransferRecord) {
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                Icon(
-                    imageVector = if (rec.outgoing) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
-                    contentDescription = null,
-                    tint = if (rec.outgoing) CyanAccent else EmeraldAccent,
-                    modifier = Modifier.size(20.dp)
+            Icon(
+                imageVector = if (rec.outgoing) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                contentDescription = null,
+                tint = if (rec.outgoing) p.accent else p.success,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    rec.fileName,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.textPrimary,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.width(10.dp))
-                Column {
-                    Text(rec.file_nameCompat(), fontWeight = FontWeight.Medium, color = Color.White, fontSize = 14.sp)
-                    rec.destinationPath?.let { path ->
-                        Text(path, color = MutedText, fontSize = 11.5.sp)
-                    }
-                }
+                val sub = rec.destinationPath ?: "${rec.peerName}"
+                Text(
+                    sub,
+                    color = p.textMuted,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = formatBytes(rec.totalBytes.toLong()),
-                color = CyanAccent,
+                color = p.accent,
+                fontWeight = FontWeight.SemiBold,
                 fontSize = 12.5.sp
             )
         }
     }
 }
 
-private fun FfiTransferRecord.file_nameCompat(): String = fileName
-
 @Composable
 private fun PinDialog(
+    p: AppPalette,
     prompt: PinPromptUi,
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit
 ) {
-    var pinInput by remember { mutableStateOf("") }
+    var pinInput by remember(prompt.sessionId, prompt.errorHint) { mutableStateOf("") }
     AlertDialog(
-        containerColor = CardDark,
-        titleContentColor = Color.White,
-        textContentColor = Color.White,
+        containerColor = p.surface,
+        titleContentColor = p.textPrimary,
+        textContentColor = p.textPrimary,
         onDismissRequest = onDismiss,
         title = { Text("Pair with ${prompt.peerName}", fontWeight = FontWeight.Bold) },
         text = {
             if (prompt.displayPin != null) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                    Text("Enter this 4-digit PIN on ${prompt.peerName}:", color = MutedText)
-                    Spacer(Modifier.height(12.dp))
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Text(
-                        prompt.displayPin,
-                        fontSize = 36.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = CyanAccent
+                        "Enter this 4-digit PIN on ${prompt.peerName}:",
+                        color = p.textMuted
                     )
+                    Spacer(Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(p.surfaceAlt)
+                            .border(1.5.dp, p.accent, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 28.dp, vertical = 12.dp)
+                    ) {
+                        Text(
+                            prompt.displayPin,
+                            fontSize = 36.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = p.accent
+                        )
+                    }
                 }
             } else {
                 Column {
-                    Text("Enter the 4-digit PIN shown on ${prompt.peerName}:", color = MutedText)
+                    Text(
+                        "Enter the 4-digit PIN shown on ${prompt.peerName}:",
+                        color = p.textMuted
+                    )
+                    prompt.errorHint?.let { err ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(err, color = p.danger, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                    }
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = pinInput,
@@ -826,29 +1402,72 @@ private fun PinDialog(
             if (prompt.displayPin != null) {
                 Button(
                     onClick = onDismiss,
-                    colors = ButtonDefaults.buttonColors(containerColor = VioletAccent)
-                ) { Text("OK", color = Color.White) }
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent)
+                ) { Text("OK", color = p.accentText, fontWeight = FontWeight.Bold) }
             } else {
                 Button(
                     enabled = pinInput.length == 4,
                     onClick = { onSubmit(pinInput) },
-                    colors = ButtonDefaults.buttonColors(containerColor = CyanAccent)
-                ) { Text("Pair", color = BgDark, fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent)
+                ) { Text("Verify & Pair", color = p.accentText, fontWeight = FontWeight.Bold) }
             }
         },
         dismissButton = {
             if (prompt.displayPin == null) {
-                TextButton(onClick = onDismiss) { Text("Cancel", color = MutedText) }
+                TextButton(onClick = onDismiss) { Text("Cancel", color = p.textMuted) }
+            }
+        }
+    )
+}
+
+@Composable
+private fun WhatsNewDialog(
+    p: AppPalette,
+    notes: String,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        containerColor = p.surface,
+        titleContentColor = p.textPrimary,
+        textContentColor = p.textPrimary,
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text("What's New in LinkJet", fontWeight = FontWeight.Bold)
+                Text(
+                    "v${BuildConfig.VERSION_NAME} • Publisher: Sumit Solanki",
+                    fontSize = 12.sp,
+                    color = p.textMuted
+                )
+            }
+        },
+        text = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(notes, color = p.textPrimary, fontSize = 13.sp, lineHeight = 19.sp)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent)
+            ) {
+                Text("Got it", color = p.accentText, fontWeight = FontWeight.Bold)
             }
         }
     )
 }
 
 private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0) return ""
+    if (bytes <= 0L) return "0 B"
+    if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
-    if (kb < 1024) return String.format("%.1f KB", kb)
+    if (kb < 1024.0) return String.format("%.1f KB", kb)
     val mb = kb / 1024.0
-    if (mb < 1024) return String.format("%.1f MB", mb)
+    if (mb < 1024.0) return String.format("%.1f MB", mb)
     return String.format("%.2f GB", mb / 1024.0)
 }

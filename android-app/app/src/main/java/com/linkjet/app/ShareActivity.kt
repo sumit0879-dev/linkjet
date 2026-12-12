@@ -7,8 +7,8 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import com.linkjet.app.service.LinkJetForegroundService
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -19,7 +19,7 @@ class ShareActivity : Activity() {
 
         val uris = extractUris(intent)
         if (uris.isEmpty()) {
-            Toast.makeText(this, "No files selected to share", Toast.LENGTH_SHORT).show()
+            startActivity(Intent(this, MainActivity::class.java))
             finish()
             return
         }
@@ -35,8 +35,14 @@ class ShareActivity : Activity() {
         LinkJetForegroundService.start(this)
         Toast.makeText(this, "Sending ${uris.size} item(s) via LinkJet...", Toast.LENGTH_SHORT).show()
 
-        CoroutineScope(Dispatchers.IO).launch {
+        app.appScope.launch {
             try {
+                // Allow foreground service & Wi-Fi discovery brief startup window on cold start
+                var waitMs = 0
+                while (!app.uiState.value.isListening && waitMs < 2000) {
+                    delay(100)
+                    waitMs += 100
+                }
                 val fdItems = app.storageBridge.openOutgoingFdItems(uris)
                 if (fdItems.isNotEmpty()) {
                     app.engine.sendFdItems(fdItems)
@@ -45,26 +51,28 @@ class ShareActivity : Activity() {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(applicationContext, "LinkJet error: ${t.message}", Toast.LENGTH_LONG).show()
                 }
-            } finally {
-                withContext(Dispatchers.Main) {
-                    finish()
-                }
             }
         }
+        finish()
     }
 
     private fun extractUris(intent: Intent?): List<Uri> {
         if (intent == null) return emptyList()
-        return when (intent.action) {
+        val collected = LinkedHashSet<Uri>()
+        when (intent.action) {
             Intent.ACTION_SEND -> {
-                val uri = getParcelableUri(intent, Intent.EXTRA_STREAM)
-                listOfNotNull(uri)
+                getParcelableUri(intent, Intent.EXTRA_STREAM)?.let { collected.add(it) }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
-                getParcelableUriList(intent, Intent.EXTRA_STREAM)
+                collected.addAll(getParcelableUriList(intent, Intent.EXTRA_STREAM))
             }
-            else -> emptyList()
         }
+        intent.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { collected.add(it) }
+            }
+        }
+        return collected.toList()
     }
 
     @Suppress("DEPRECATION")

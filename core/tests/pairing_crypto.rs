@@ -85,4 +85,9 @@ fn global_pairing_lockout_persists_across_sessions() {
         .start_session("2222".into(), [5; 16], [6; 16], [3; 32], [4; 32])
         .expect_err("new connection must not reset brute-force lockout");
     assert!(err.to_string().contains("locked"));
+
+    let gate2 = GlobalPairingGate::new();
+    let s2 = gate2.start_session("1234".into(), [1; 16], [2; 16], [3; 32], [4; 32]).unwrap();
+    gate2.clear_active_session();
+    assert!(gate2.verify_session(s2, &[0xAA; 32]).is_err());
 }

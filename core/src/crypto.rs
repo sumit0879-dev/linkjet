@@ -188,7 +188,7 @@ impl GlobalPairingGate {
         }
     }
 
-    pub fn check_locked(inner: &mut GlobalPairingInner) -> Result<()> {
+    fn check_locked(inner: &mut GlobalPairingInner) -> Result<()> {
         if let Some(until) = inner.locked_until {
             if Instant::now() < until {
                 return Err(anyhow!("pairing locked after too many failed attempts"));
@@ -244,6 +244,12 @@ impl GlobalPairingGate {
                 g.active_session = None;
                 Err(e)
             }
+        }
+    }
+
+    pub fn clear_active_session(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.active_session = None;
         }
     }
 }

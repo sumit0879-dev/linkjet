@@ -98,10 +98,11 @@ class AndroidStorageBridge(private val context: Context) {
             return null
         }
 
+        val committedName = targetDoc.name ?: uniqueName
         val folderLabel = getSaveFolderLabel() ?: "Selected Folder"
         val prefix = if (useSubfolder) "$folderLabel/LinkJet" else folderLabel
         val relDir = parts.dropLast(1).joinToString("/")
-        return if (relDir.isEmpty()) "$prefix/$uniqueName" else "$prefix/$relDir/$uniqueName"
+        return if (relDir.isEmpty()) "$prefix/$committedName" else "$prefix/$relDir/$committedName"
     }
 
     private fun resolveUniqueDocName(dir: DocumentFile, name: String): String {
@@ -116,42 +117,53 @@ class AndroidStorageBridge(private val context: Context) {
         return name
     }
 
+    private fun openSeekableFd(uri: Uri, safeName: String): Pair<ParcelFileDescriptor, Long> {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+        if (pfd != null) {
+            val statSize = pfd.statSize
+            if (statSize >= 0) {
+                return pfd to statSize
+            }
+            // Non-seekable stream (e.g. cloud pipe): close and spool to seekable cache FD so Rust pread() succeeds.
+            pfd.close()
+        }
+
+        val tmp = File(context.cacheDir, "send_${System.nanoTime()}_$safeName")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmp).use { output ->
+                    input.copyTo(output, 262_144)
+                }
+            } ?: throw IllegalStateException("Unable to read URI $uri")
+            val tmpPfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+            val len = tmp.length()
+            tmp.delete()
+            return tmpPfd to len
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
     fun openOutgoingFdItems(uris: List<Uri>): List<FfiSendFdItem> {
         val opened = mutableListOf<Triple<ParcelFileDescriptor, String, Long>>()
+        val usedNames = HashSet<String>()
         try {
             for (uri in uris) {
-                val (name, queriedSize) = queryNameAndSize(uri)
-                val safeName = sanitizeFilename(name)
-                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                if (pfd != null) {
-                    val statSize = pfd.statSize
-                    if (statSize >= 0 || (queriedSize != null && queriedSize >= 0)) {
-                        val finalSize = if (statSize >= 0) statSize else queriedSize!!
-                        opened.add(Triple(pfd, safeName, finalSize))
-                        continue
-                    }
-                    pfd.close()
+                val (name, _) = queryNameAndSize(uri)
+                var safeName = sanitizeFilename(name)
+                if (!usedNames.add(safeName)) {
+                    val dot = safeName.lastIndexOf('.')
+                    val stem = if (dot > 0) safeName.substring(0, dot) else safeName
+                    val ext = if (dot > 0) safeName.substring(dot) else ""
+                    var idx = 1
+                    while (!usedNames.add("$stem ($idx)$ext")) idx++
+                    safeName = "$stem ($idx)$ext"
                 }
-
-                // Fallback for virtual streams without seekable FD size: spool into temp cache FD
-                val tmp = File(context.cacheDir, "send_${System.nanoTime()}_$safeName")
-                try {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tmp).use { output ->
-                            input.copyTo(output, 262_144)
-                        }
-                    } ?: throw IllegalStateException("Unable to read URI $uri")
-                    val tmpPfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
-                    val len = tmp.length()
-                    tmp.delete()
-                    opened.add(Triple(tmpPfd, safeName, len))
-                } catch (t: Throwable) {
-                    tmp.delete()
-                    throw t
-                }
+                val (pfd, finalSize) = openSeekableFd(uri, safeName)
+                opened.add(Triple(pfd, safeName, finalSize))
             }
 
-            // Detach ownership only after ALL URIs opened cleanly so no FDs leak on error.
             return opened.map { (pfd, relName, len) ->
                 FfiSendFdItem(
                     rawFd = pfd.detachFd(),
@@ -206,9 +218,7 @@ class AndroidStorageBridge(private val context: Context) {
             if (child.isDirectory) {
                 collectDocFiles(child, childRel, out)
             } else if (child.isFile) {
-                val pfd = context.contentResolver.openFileDescriptor(child.uri, "r") ?: continue
-                val statSize = pfd.statSize
-                val len = if (statSize >= 0) statSize else child.length()
+                val (pfd, len) = openSeekableFd(child.uri, seg)
                 out.add(Triple(pfd, childRel, len.coerceAtLeast(0L)))
             }
         }
@@ -238,16 +248,17 @@ class AndroidStorageBridge(private val context: Context) {
 
     private fun sanitizeFilename(raw: String): String {
         val cleaned = raw.replace(Regex("""[\\/:*?"<>|\u0000-\u001F]"""), "_").trim()
-        val base = cleaned.substringBefore('.').trimEnd(' ', '.').uppercase()
+        val trimmed = cleaned.trimEnd('.', ' ')
+        val base = trimmed.substringBefore('.').trimEnd(' ', '.').uppercase()
         val reserved = setOf(
             "CON", "PRN", "AUX", "NUL",
             "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
             "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
         )
         return when {
-            cleaned.isBlank() || cleaned == "." || cleaned == ".." -> "file.bin"
-            base in reserved -> "_$cleaned"
-            else -> cleaned
+            trimmed.isBlank() || trimmed == "." || trimmed == ".." -> "file.bin"
+            base in reserved -> "_$trimmed"
+            else -> trimmed
         }
     }
 

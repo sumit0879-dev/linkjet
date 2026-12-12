@@ -34,6 +34,9 @@ pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf> {
         if part.is_empty() || part == "." || part == ".." {
             return Err(anyhow!("unsafe path segment in '{rel}'"));
         }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return Err(anyhow!("trailing dot or space in filename '{part}'"));
+        }
         if part.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
             return Err(anyhow!("illegal filename character in '{part}'"));
         }

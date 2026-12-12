@@ -34,12 +34,15 @@ use uuid::Uuid;
 
 pub trait ReceiverCallbacks: Send + Sync + 'static {
     fn on_pairing_pin(&self, session_id: Uuid, peer_name: String, pin: String);
+    fn on_pairing_failed(&self, _reason: String) {}
     fn on_peer_paired(&self, peer: TrustedPeer);
     fn on_destination_missing(&self);
+    fn on_transfer_started(&self, _transfer_id: [u8; 16], _total_bytes: u64) {}
     fn on_transfer_progress(&self, transfer_id: [u8; 16], done: u64, total: u64, bps: f64);
     fn on_file_committed(&self, file_name: String, final_path: String);
     fn on_transfer_complete(&self, transfer_id: [u8; 16]);
     fn on_transfer_cancelled(&self, transfer_id: [u8; 16]);
+    fn on_transfer_error(&self, _msg: String) {}
 }
 
 struct ActiveFileEntry {
@@ -58,6 +61,7 @@ pub(crate) struct ActiveIncomingTransfer {
     transfer_id: [u8; 16],
     total_bytes: u64,
     bytes_received: AtomicU64,
+    session_bytes_received: AtomicU64,
     started_at: Instant,
     files: HashMap<u32, Arc<ActiveFileEntry>>,
     committed_count: AtomicU64,
@@ -84,7 +88,8 @@ pub struct TransferServer {
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
-    active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    pairing_gate: Arc<GlobalPairingGate>,
 }
 
 impl TransferServer {
@@ -114,12 +119,13 @@ impl TransferServer {
         let local_addr = listener.local_addr()?;
 
         let acceptor = TlsAcceptor::from(server_cfg);
-        let active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>> =
-            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let pairing_gate = Arc::new(GlobalPairingGate::new());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let active_cl = active_transfers.clone();
+        let gate_cl = pairing_gate.clone();
         let accept_task = tokio::spawn(async move {
             loop {
                 if *shutdown_rx.borrow() {
@@ -139,7 +145,7 @@ impl TransferServer {
                         let hooks = hooks.clone();
                         let callbacks = callbacks.clone();
                         let active_transfers = active_cl.clone();
-                        let pairing_gate = pairing_gate.clone();
+                        let pairing_gate = gate_cl.clone();
 
                         tokio::spawn(async move {
                             if let Err(e) = handle_connection(
@@ -150,7 +156,7 @@ impl TransferServer {
                                 cfg_store,
                                 committer,
                                 hooks,
-                                callbacks,
+                                callbacks.clone(),
                                 active_transfers,
                                 pairing_gate,
                             )
@@ -169,6 +175,7 @@ impl TransferServer {
             shutdown_tx,
             accept_task: Some(accept_task),
             active_transfers,
+            pairing_gate,
         })
     }
 
@@ -176,9 +183,13 @@ impl TransferServer {
         self.local_addr
     }
 
+    pub(crate) fn clear_pairing_state(&self) {
+        self.pairing_gate.clear_active_session();
+    }
+
     pub(crate) fn active_transfers_handle(
         &self,
-    ) -> Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>> {
+    ) -> Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>> {
         self.active_transfers.clone()
     }
 
@@ -197,7 +208,7 @@ impl TransferServer {
     }
 
     pub async fn cancel_active(&self) -> bool {
-        let map = self.active_transfers.lock().await;
+        let map = self.active_transfers.lock().unwrap();
         Self::cancel_in_map(&map)
     }
 
@@ -227,7 +238,7 @@ async fn handle_connection(
     committer: Arc<dyn StorageCommitter>,
     hooks: Arc<dyn NetworkHooks>,
     callbacks: Arc<dyn ReceiverCallbacks>,
-    active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
     pairing_gate: Arc<GlobalPairingGate>,
 ) -> Result<()> {
     let mut tls = acceptor.accept(tcp).await?;
@@ -294,12 +305,13 @@ async fn handle_control_stream(
     cfg_store: ConfigStore,
     committer: Arc<dyn StorageCommitter>,
     callbacks: Arc<dyn ReceiverCallbacks>,
-    active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
     pairing_gate: Arc<GlobalPairingGate>,
 ) -> Result<()> {
     let mut pending_peer_meta: Option<(Uuid, String, linkjet_protocol::discovery::Platform)> = None;
     let mut current_transfer: Option<Arc<ActiveIncomingTransfer>> = None;
     let mut frame_reader = ControlFrameReader::new();
+    let mut transfer_finished = false;
 
     loop {
         let msg = if let Some(ref tr) = current_transfer {
@@ -407,6 +419,7 @@ async fn handle_control_stream(
             }
             ControlMsg::PairVerify(verify) => {
                 let Some((dev_id, ref dev_name, platform)) = pending_peer_meta else {
+                    callbacks.on_pairing_failed("No pairing request in progress".to_string());
                     write_control_msg(
                         &mut tls,
                         &ControlMsg::PairResult(PairResult {
@@ -430,6 +443,7 @@ async fn handle_control_stream(
                             cfg.trusted_peer = Some(trusted.clone());
                             let _ = cfg_store.save(&cfg);
                         }
+                        pending_peer_meta = None;
                         callbacks.on_peer_paired(trusted);
                         write_control_msg(
                             &mut tls,
@@ -452,11 +466,14 @@ async fn handle_control_stream(
                         .await?;
                     }
                     Err(e) => {
+                        let reason = e.to_string();
+                        pending_peer_meta = None;
+                        callbacks.on_pairing_failed(reason.clone());
                         write_control_msg(
                             &mut tls,
                             &ControlMsg::PairResult(PairResult {
                                 accepted: false,
-                                reason: Some(e.to_string()),
+                                reason: Some(reason),
                             }),
                         )
                         .await?;
@@ -469,6 +486,7 @@ async fn handle_control_stream(
                     if tr.transfer_id == transfer_id {
                         let _ = tr.cancel_tx.send(true);
                         tr.cleanup_uncommitted_staging();
+                        transfer_finished = true;
                         callbacks.on_transfer_cancelled(transfer_id);
                         break;
                     }
@@ -507,6 +525,22 @@ async fn handle_control_stream(
                 let mut pre_done_bytes = 0u64;
 
                 for fmeta in &offer.files {
+                    if fmeta.chunk_size == 0
+                        || fmeta.chunk_size as usize > CHUNK_SIZE
+                        || fmeta.total_chunks as u64 != fmeta.size.div_ceil(fmeta.chunk_size as u64)
+                    {
+                        write_control_msg(
+                            &mut tls,
+                            &ControlMsg::TransferRejected {
+                                transfer_id: offer.transfer_id,
+                                reason: RejectReason::ProtocolError(
+                                    "invalid chunk metadata".to_string(),
+                                ),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                     let sanitized = match sanitize_rel_path(&fmeta.rel_path) {
                         Ok(p) => p,
                         Err(e) => {
@@ -572,6 +606,7 @@ async fn handle_control_stream(
                     transfer_id: offer.transfer_id,
                     total_bytes: offer.total_bytes,
                     bytes_received: AtomicU64::new(pre_done_bytes),
+                    session_bytes_received: AtomicU64::new(0),
                     started_at: Instant::now(),
                     files: files_map,
                     committed_count: AtomicU64::new(0),
@@ -580,9 +615,10 @@ async fn handle_control_stream(
                 });
                 active_transfers
                     .lock()
-                    .await
+                    .unwrap()
                     .insert(offer.transfer_id, transfer.clone());
                 current_transfer = Some(transfer);
+                callbacks.on_transfer_started(offer.transfer_id, offer.total_bytes);
 
                 write_control_msg(
                     &mut tls,
@@ -632,6 +668,22 @@ async fn handle_control_stream(
                                 tr.cleanup_uncommitted_staging();
                                 callbacks.on_transfer_cancelled(transfer_id);
                                 return Ok(());
+                            }
+                        }
+                        msg_res = frame_reader.next_msg(&mut tls) => {
+                            match msg_res {
+                                Ok(ControlMsg::TransferCancelled { transfer_id: cid }) if cid == transfer_id => {
+                                    let _ = tr.cancel_tx.send(true);
+                                    tr.cleanup_uncommitted_staging();
+                                    callbacks.on_transfer_cancelled(transfer_id);
+                                    return Ok(());
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    active_transfers.lock().unwrap().remove(&transfer_id);
+                                    callbacks.on_transfer_error("Sender disconnected mid-transfer".to_string());
+                                    return Ok(());
+                                }
                             }
                         }
                         _ = notified => {}
@@ -763,7 +815,8 @@ async fn handle_control_stream(
                 let committed = tr.committed_count.fetch_add(1, Ordering::AcqRel) + 1;
                 tracing::info!("receiver: committed file_id={file_id} ({committed}/{})", tr.files.len());
                 if committed as usize == tr.files.len() {
-                    active_transfers.lock().await.remove(&transfer_id);
+                    active_transfers.lock().unwrap().remove(&transfer_id);
+                    transfer_finished = true;
                     callbacks.on_transfer_complete(transfer_id);
                     write_control_msg(&mut tls, &ControlMsg::TransferComplete { transfer_id }).await?;
                     tracing::info!("receiver: TransferComplete sent");
@@ -775,7 +828,14 @@ async fn handle_control_stream(
     }
 
     if let Some(tr) = current_transfer {
-        active_transfers.lock().await.remove(&tr.transfer_id);
+        active_transfers.lock().unwrap().remove(&tr.transfer_id);
+        if !transfer_finished && !*tr.cancel_rx.borrow() {
+            callbacks.on_transfer_error("Sender disconnected before transfer completed".to_string());
+        }
+    }
+    if pending_peer_meta.is_some() {
+        pairing_gate.clear_active_session();
+        callbacks.on_pairing_failed("Peer disconnected before completing pairing".to_string());
     }
     let _ = tls.shutdown().await;
     Ok(())
@@ -783,7 +843,7 @@ async fn handle_control_stream(
 
 async fn handle_data_stream(
     mut tls: ServerTlsStream<TcpStream>,
-    active_transfers: Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+    active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
     callbacks: Arc<dyn ReceiverCallbacks>,
 ) -> Result<()> {
     let mut header_init = [0u8; 17];
@@ -796,7 +856,7 @@ async fn handle_data_stream(
 
     let mut transfer = None;
     for _ in 0..40 {
-        if let Some(t) = active_transfers.lock().await.get(&transfer_id).cloned() {
+        if let Some(t) = active_transfers.lock().unwrap().get(&transfer_id).cloned() {
             transfer = Some(t);
             break;
         }
@@ -881,11 +941,13 @@ async fn handle_data_stream(
             .ok_or_else(|| anyhow!("part file already closed"))?;
         tokio::task::spawn_blocking(move || pwrite_all(&file, offset, &data)).await??;
 
-        let was_newly_completed = {
+        let was_newly_completed = if *cancel_rx.borrow() {
+            false
+        } else {
             let mut dirty = entry.dirty_chunks.lock().unwrap();
             let mut state = entry.state.lock().unwrap();
             let already = state.resume_state().is_completed(hdr.chunk_index);
-            if !already {
+            if !already && !*cancel_rx.borrow() {
                 *dirty += 1;
                 let next_done = entry.completed_chunks.load(Ordering::Acquire) + 1;
                 if *dirty >= 16 || next_done >= entry.meta.total_chunks as u64 {
@@ -907,8 +969,12 @@ async fn handle_data_stream(
                 .bytes_received
                 .fetch_add(len as u64, Ordering::AcqRel)
                 + len as u64;
-            let elapsed = transfer.started_at.elapsed().as_secs_f64().max(0.001);
-            let bps = done_bytes as f64 / elapsed;
+            let session_bytes = transfer
+                .session_bytes_received
+                .fetch_add(len as u64, Ordering::AcqRel)
+                + len as u64;
+            let elapsed = transfer.started_at.elapsed().as_secs_f64().max(0.01);
+            let bps = session_bytes as f64 / elapsed;
             callbacks.on_transfer_progress(transfer_id, done_bytes, transfer.total_bytes, bps);
         }
     }

@@ -388,3 +388,65 @@ async fn cancelling_active_transfer_aborts_cleanly_and_removes_staging() {
     assert!(!save_b.join("huge.bin").exists());
     server_b.shutdown_and_wait().await;
 }
+
+#[test]
+fn engine_unpair_emits_event_and_clear_history_persists() {
+    use linkjet_core::config::TransferRecord;
+    use linkjet_core::transfer::{CoreEvent, CoreEventSink, LinkJetEngine};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct UnpairWatcher {
+        saw_unpaired: AtomicBool,
+    }
+    impl CoreEventSink for UnpairWatcher {
+        fn on_event(&self, event: CoreEvent) {
+            if matches!(event, CoreEvent::Unpaired) {
+                self.saw_unpaired.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    let mut cfg = store.load_or_init("Laptop", Platform::Windows).unwrap();
+    cfg.trusted_peer = Some(TrustedPeer {
+        device_id: Uuid::new_v4(),
+        device_name: "Phone".to_string(),
+        platform: Platform::Android,
+        cert_fingerprint: [0x55; 32],
+    });
+    cfg.recent_transfers.push(TransferRecord {
+        id: "abc".to_string(),
+        file_name: "demo.zip".to_string(),
+        total_bytes: 1024,
+        outgoing: false,
+        peer_name: "Phone".to_string(),
+        timestamp_unix: 100,
+        success: true,
+        destination_path: None,
+    });
+    store.save(&cfg).unwrap();
+
+    let watcher = Arc::new(UnpairWatcher {
+        saw_unpaired: AtomicBool::new(false),
+    });
+    let engine = LinkJetEngine::new(
+        dir.path().to_path_buf(),
+        "Laptop".to_string(),
+        Platform::Windows,
+        Arc::new(DefaultNetworkHooks),
+        None,
+        watcher.clone(),
+    )
+    .unwrap();
+
+    assert!(engine.get_paired_peer().is_some());
+    assert_eq!(engine.get_config().recent_transfers.len(), 1);
+
+    engine.unpair().unwrap();
+    assert!(engine.get_paired_peer().is_none());
+    assert!(watcher.saw_unpaired.load(Ordering::Acquire));
+
+    engine.clear_transfer_history().unwrap();
+    assert!(engine.get_config().recent_transfers.is_empty());
+}

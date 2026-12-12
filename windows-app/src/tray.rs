@@ -1,11 +1,99 @@
-use crate::context_menu::{is_autostart_enabled, is_context_menu_registered};
+use crate::context_menu::{
+    is_autostart_enabled, is_context_menu_registered, register_context_menu, set_autostart,
+    unregister_context_menu,
+};
 use crate::notify::show_toast;
+use crate::pairing_ui::{pick_files_fallback_dialog, pick_folder_to_send_dialog};
 use anyhow::Result;
+use eframe::egui;
 use linkjet_core::transfer::{CoreEvent, CoreEventSink, LinkJetEngine};
-use std::sync::{Arc, Mutex};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use uuid::Uuid;
+
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+static EGUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
+
+pub fn register_ui_handles(hwnd: isize, ctx: egui::Context) {
+    if hwnd != 0 {
+        MAIN_HWND.store(hwnd, Ordering::Release);
+    }
+    if let Ok(mut g) = EGUI_CTX.lock() {
+        *g = Some(ctx);
+    }
+}
+
+pub fn set_window_hidden(hidden: bool) {
+    WINDOW_HIDDEN.store(hidden, Ordering::Release);
+}
+
+pub fn request_ui_repaint() {
+    if let Ok(g) = EGUI_CTX.lock() {
+        if let Some(ref ctx) = *g {
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub fn wake_and_focus_dashboard(state: &Arc<Mutex<SharedUiState>>) {
+    if let Ok(mut st) = state.lock() {
+        st.show_window_requested = true;
+    }
+    WINDOW_HIDDEN.store(false, Ordering::Release);
+
+    let raw_hwnd = MAIN_HWND.load(Ordering::Acquire);
+    if raw_hwnd != 0 {
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                BringWindowToTop, IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow,
+                HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+                SW_SHOW,
+            };
+            let hwnd = HWND(raw_hwnd as *mut core::ffi::c_void);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            // Brief TOPMOST toggle bypasses Windows background foreground restrictions reliably.
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    if let Ok(g) = EGUI_CTX.lock() {
+        if let Some(ref ctx) = *g {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ActiveTransferUi {
@@ -21,6 +109,8 @@ pub struct PinPromptUi {
     pub session_id: Uuid,
     pub peer_name: String,
     pub display_pin: Option<String>,
+    pub error_hint: Option<String>,
+    pub needs_initial_focus: bool,
 }
 
 #[derive(Debug, Default)]
@@ -28,33 +118,78 @@ pub struct SharedUiState {
     pub show_window_requested: bool,
     pub active_transfer: Option<ActiveTransferUi>,
     pub pin_prompt: Option<PinPromptUi>,
-    pub status_banner: Option<(String, bool)>, // (message, is_error)
+    pub status_banner: Option<(String, bool)>,
+    pub pending_save_dir: Option<Option<PathBuf>>,
+    pub registry_dirty: bool,
+    pub confirm_unpair: bool,
 }
 
-pub fn generate_logo_rgba() -> (Vec<u8>, u32, u32) {
-    let size = 32usize;
+/// Renders LinkJet's electric-sky -> indigo rounded-squircle + crisp white lightning bolt.
+pub fn generate_logo_rgba(size: usize) -> (Vec<u8>, u32, u32) {
     let mut rgba = vec![0u8; size * size * 4];
+    let s = size as f32;
+    let pad = s * 0.05;
+    let half = (s - 2.0 * pad) * 0.5;
+    let cx = s * 0.5;
+    let cy = s * 0.5;
+    let corner = s * 0.24;
+    let inner_r = corner;
+
+    // 6-vertex lightning bolt normalized to [0..1]
+    let bolt = [
+        (0.56_f32, 0.17_f32),
+        (0.27_f32, 0.55_f32),
+        (0.48_f32, 0.55_f32),
+        (0.42_f32, 0.83_f32),
+        (0.73_f32, 0.44_f32),
+        (0.52_f32, 0.44_f32),
+    ];
+
+    fn point_in_poly(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+        let mut inside = false;
+        let mut j = poly.len() - 1;
+        for i in 0..poly.len() {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            let intersect =
+                ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6) + xi);
+            if intersect {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    }
+
     for y in 0..size {
         for x in 0..size {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            // Signed distance to rounded box
+            let qx = (fx - cx).abs() - (half - inner_r);
+            let qy = (fy - cy).abs() - (half - inner_r);
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - inner_r;
             let idx = (y * size + x) * 4;
-            if dist <= 14.2 {
-                // Cyan -> Electric Indigo vibrant gradient
-                let t = (x + y) as f32 / 62.0;
-                rgba[idx] = (14.0 + t * 110.0) as u8;
-                rgba[idx + 1] = (210.0 - t * 115.0) as u8;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            }
-            let in_top = (7..=16).contains(&y) && (16 - (y - 7)..=18 - (y - 7) / 2).contains(&x);
-            let in_bot = (15..=24).contains(&y) && (14 + (y - 15) / 2..=22 - (y - 15)).contains(&x);
-            if in_top || in_bot {
-                rgba[idx] = 255;
-                rgba[idx + 1] = 255;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
+            if dist <= 0.5 {
+                let aa = (0.5 - dist).clamp(0.0, 1.0);
+                let t = ((fx + fy) / (2.0 * s)).clamp(0.0, 1.0);
+                let r = 14.0 + t * (79.0 - 14.0);
+                let g = 165.0 + t * (70.0 - 165.0);
+                let b = 233.0 + t * (229.0 - 233.0);
+
+                let nx = fx / s;
+                let ny = fy / s;
+                if point_in_poly(nx, ny, &bolt) {
+                    rgba[idx] = 255;
+                    rgba[idx + 1] = 255;
+                    rgba[idx + 2] = 255;
+                    rgba[idx + 3] = (255.0 * aa) as u8;
+                } else {
+                    rgba[idx] = r as u8;
+                    rgba[idx + 1] = g as u8;
+                    rgba[idx + 2] = b as u8;
+                    rgba[idx + 3] = (255.0 * aa) as u8;
+                }
             }
         }
     }
@@ -63,116 +198,172 @@ pub fn generate_logo_rgba() -> (Vec<u8>, u32, u32) {
 
 pub struct GuiEventSink {
     pub state: Arc<Mutex<SharedUiState>>,
+    pub incoming_files_count: AtomicU32,
+}
+
+impl GuiEventSink {
+    pub fn new(state: Arc<Mutex<SharedUiState>>) -> Self {
+        Self {
+            state,
+            incoming_files_count: AtomicU32::new(0),
+        }
+    }
 }
 
 impl CoreEventSink for GuiEventSink {
     fn on_event(&self, event: CoreEvent) {
-        let mut st = self.state.lock().unwrap();
-        match event {
-            CoreEvent::PairingPinDisplay {
-                session_id,
-                peer_name,
-                pin,
-            } => {
-                st.pin_prompt = Some(PinPromptUi {
+        let mut wake_now = false;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match event {
+                CoreEvent::PairingPinDisplay {
                     session_id,
                     peer_name,
-                    display_pin: Some(pin),
-                });
-                st.show_window_requested = true;
-            }
-            CoreEvent::PairingPinInputRequired {
-                session_id,
-                peer_name,
-            } => {
-                st.pin_prompt = Some(PinPromptUi {
+                    pin,
+                } => {
+                    st.pin_prompt = Some(PinPromptUi {
+                        session_id,
+                        peer_name: peer_name.clone(),
+                        display_pin: Some(pin.clone()),
+                        error_hint: None,
+                        needs_initial_focus: false,
+                    });
+                    st.show_window_requested = true;
+                    wake_now = true;
+                    show_toast(
+                        &format!("LinkJet Pairing PIN: {pin}"),
+                        &format!("Enter {pin} on {peer_name} to connect."),
+                    );
+                }
+                CoreEvent::PairingPinInputRequired {
                     session_id,
                     peer_name,
-                    display_pin: None,
-                });
-                st.show_window_requested = true;
-            }
-            CoreEvent::PairingCompleted(p) => {
-                st.pin_prompt = None;
-                st.status_banner = Some((format!("Paired with {}", p.device_name), false));
-                show_toast("LinkJet Paired", &format!("Trusted device: {}", p.device_name));
-            }
-            CoreEvent::PairingFailed(reason) => {
-                st.pin_prompt = None;
-                st.status_banner = Some((format!("Pairing failed: {reason}"), true));
-                show_toast("LinkJet Pairing Failed", &reason);
-            }
-            CoreEvent::DestinationNotConfigured => {
-                st.status_banner = Some((
-                    "Pick a Save Folder first to accept incoming files.".to_string(),
-                    true,
-                ));
-                st.show_window_requested = true;
-                show_toast(
-                    "LinkJet: Select Save Folder",
-                    "Open LinkJet to choose your Save Folder.",
-                );
-            }
-            CoreEvent::TransferStarted {
-                transfer_id,
-                total_bytes,
-                outgoing,
-            } => {
-                st.active_transfer = Some(ActiveTransferUi {
+                    error_hint,
+                } => {
+                    st.pin_prompt = Some(PinPromptUi {
+                        session_id,
+                        peer_name: peer_name.clone(),
+                        display_pin: None,
+                        error_hint,
+                        needs_initial_focus: true,
+                    });
+                    st.show_window_requested = true;
+                    wake_now = true;
+                    show_toast(
+                        "LinkJet Pairing Request",
+                        &format!("Enter the 4-digit PIN shown on {peer_name}."),
+                    );
+                }
+                CoreEvent::PairingCompleted(p) => {
+                    st.pin_prompt = None;
+                    st.confirm_unpair = false;
+                    st.status_banner = Some((format!("Paired with {}", p.device_name), false));
+                    show_toast("LinkJet Paired", &format!("Trusted device: {}", p.device_name));
+                }
+                CoreEvent::PairingFailed(reason) => {
+                    st.pin_prompt = None;
+                    st.status_banner = Some((format!("Pairing failed: {reason}"), true));
+                    show_toast("LinkJet Pairing Failed", &reason);
+                }
+                CoreEvent::Unpaired => {
+                    st.pin_prompt = None;
+                    st.active_transfer = None;
+                    st.confirm_unpair = false;
+                    st.status_banner = Some(("Device unpaired.".to_string(), false));
+                }
+                CoreEvent::DestinationNotConfigured => {
+                    st.status_banner = Some((
+                        "Pick a Save Folder in Settings or Transfer before receiving files."
+                            .to_string(),
+                        true,
+                    ));
+                    st.show_window_requested = true;
+                    wake_now = true;
+                    show_toast(
+                        "LinkJet: Choose Save Folder",
+                        "Open LinkJet and choose where received files should be saved.",
+                    );
+                }
+                CoreEvent::TransferStarted {
                     transfer_id,
-                    bytes_done: 0,
                     total_bytes,
-                    speed_bps: 0.0,
                     outgoing,
-                });
-            }
-            CoreEvent::TransferProgress {
-                transfer_id,
-                bytes_done,
-                total_bytes,
-                speed_bps,
-                outgoing,
-            } => {
-                st.active_transfer = Some(ActiveTransferUi {
+                } => {
+                    if !outgoing {
+                        self.incoming_files_count.store(0, Ordering::Release);
+                    }
+                    st.active_transfer = Some(ActiveTransferUi {
+                        transfer_id,
+                        bytes_done: 0,
+                        total_bytes,
+                        speed_bps: 0.0,
+                        outgoing,
+                    });
+                }
+                CoreEvent::TransferProgress {
                     transfer_id,
                     bytes_done,
                     total_bytes,
                     speed_bps,
                     outgoing,
-                });
-            }
-            CoreEvent::FileCommitted {
-                file_name,
-                final_path,
-                outgoing: false,
-            } => {
-                show_toast(
-                    "File Received via LinkJet",
-                    &format!("{file_name}\nSaved to: {final_path}"),
-                );
-            }
-            CoreEvent::TransferCompleted { outgoing, .. } => {
-                st.active_transfer = None;
-                let msg = if outgoing {
-                    "All files sent successfully!"
-                } else {
-                    "Files received and verified!"
-                };
-                st.status_banner = Some((msg.to_string(), false));
-                if outgoing {
-                    show_toast("LinkJet Transfer Complete", msg);
+                } => {
+                    st.active_transfer = Some(ActiveTransferUi {
+                        transfer_id,
+                        bytes_done,
+                        total_bytes,
+                        speed_bps,
+                        outgoing,
+                    });
                 }
+                CoreEvent::FileCommitted {
+                    file_name,
+                    final_path,
+                    outgoing: false,
+                } => {
+                    let count = self.incoming_files_count.fetch_add(1, Ordering::AcqRel) + 1;
+                    if count == 1 {
+                        show_toast(
+                            "File Received via LinkJet",
+                            &format!("{file_name}\nSaved to: {final_path}"),
+                        );
+                    }
+                }
+                CoreEvent::TransferCompleted { outgoing, .. } => {
+                    st.active_transfer = None;
+                    let msg = if outgoing {
+                        "All files sent successfully."
+                    } else {
+                        "Files received and verified."
+                    };
+                    st.status_banner = Some((msg.to_string(), false));
+                    if outgoing {
+                        show_toast("LinkJet Transfer Complete", msg);
+                    } else {
+                        let count = self.incoming_files_count.swap(0, Ordering::AcqRel);
+                        if count > 1 {
+                            show_toast(
+                                "Folder Received via LinkJet",
+                                &format!("{count} files received and verified."),
+                            );
+                        }
+                    }
+                }
+                CoreEvent::TransferCancelled { .. } => {
+                    st.active_transfer = None;
+                    st.status_banner = Some(("Transfer cancelled.".to_string(), false));
+                }
+                CoreEvent::TransferError(msg) => {
+                    st.active_transfer = None;
+                    st.status_banner = Some((format!("Transfer error: {msg}"), true));
+                    show_toast("LinkJet Transfer Error", &msg);
+                }
+                _ => {}
             }
-            CoreEvent::TransferCancelled { .. } => {
-                st.active_transfer = None;
-                st.status_banner = Some(("Transfer cancelled.".to_string(), false));
-            }
-            CoreEvent::TransferError(msg) => {
-                st.active_transfer = None;
-                st.status_banner = Some((format!("Transfer error: {msg}"), true));
-                show_toast("LinkJet Transfer Error", &msg);
-            }
-            _ => {}
+        }
+        if wake_now {
+            wake_and_focus_dashboard(&self.state);
+        } else {
+            request_ui_repaint();
         }
     }
 }
@@ -191,7 +382,7 @@ pub struct TrayHandle {
 
 pub fn create_tray(engine: &LinkJetEngine) -> Result<TrayHandle> {
     let cfg = engine.get_config();
-    let (rgba, w, h) = generate_logo_rgba();
+    let (rgba, w, h) = generate_logo_rgba(32);
     let icon = Icon::from_rgba(rgba, w, h)?;
 
     let open_item = MenuItem::new("Open LinkJet Dashboard", true, None);
@@ -230,7 +421,7 @@ pub fn create_tray(engine: &LinkJetEngine) -> Result<TrayHandle> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("LinkJet - Fast LAN Transfer")
+        .with_tooltip("LinkJet - Direct LAN Transfer")
         .with_icon(icon)
         .build()?;
 
@@ -245,4 +436,123 @@ pub fn create_tray(engine: &LinkJetEngine) -> Result<TrayHandle> {
         autostart_item,
         quit_id: quit_item.id().clone(),
     })
+}
+
+/// Dedicated background thread so tray clicks and menu items ALWAYS work even while
+/// the eframe GUI window is hidden to tray.
+pub fn spawn_tray_event_worker(
+    tray: Arc<TrayHandle>,
+    engine: Arc<LinkJetEngine>,
+    shared_state: Arc<Mutex<SharedUiState>>,
+    exe_path: PathBuf,
+    batch_tx: mpsc::Sender<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        let tray_rx = TrayIconEvent::receiver();
+        let menu_rx = MenuEvent::receiver();
+        let dialog_busy = Arc::new(AtomicBool::new(false));
+
+        loop {
+            while let Ok(ev) = tray_rx.try_recv() {
+                let should_open = matches!(
+                    ev,
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    }
+                );
+                if should_open {
+                    wake_and_focus_dashboard(&shared_state);
+                }
+            }
+
+            while let Ok(ev) = menu_rx.try_recv() {
+                if ev.id == tray.open_id {
+                    wake_and_focus_dashboard(&shared_state);
+                } else if ev.id == tray.send_files_id {
+                    if !dialog_busy.swap(true, Ordering::AcqRel) {
+                        let btx = batch_tx.clone();
+                        let flag = dialog_busy.clone();
+                        std::thread::spawn(move || {
+                            if let Some(files) = pick_files_fallback_dialog() {
+                                for p in files {
+                                    let _ = btx.send(p);
+                                }
+                            }
+                            flag.store(false, Ordering::Release);
+                        });
+                    }
+                } else if ev.id == tray.send_folder_id {
+                    if !dialog_busy.swap(true, Ordering::AcqRel) {
+                        let btx = batch_tx.clone();
+                        let flag = dialog_busy.clone();
+                        std::thread::spawn(move || {
+                            if let Some(dir) = pick_folder_to_send_dialog() {
+                                let _ = btx.send(dir);
+                            }
+                            flag.store(false, Ordering::Release);
+                        });
+                    }
+                } else if ev.id == tray.unpair_id {
+                    match engine.unpair() {
+                        Ok(()) => {
+                            show_toast("LinkJet", "Trusted device unpaired.");
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = shared_state.lock() {
+                                st.status_banner = Some((format!("Unpair failed: {e}"), true));
+                            }
+                            show_toast("LinkJet Error", &format!("Unpair failed: {e}"));
+                        }
+                    }
+                    request_ui_repaint();
+                } else if ev.id == *tray.subfolder_item.id() {
+                    let next = tray.subfolder_item.is_checked();
+                    if let Err(e) = engine.set_use_subfolder(next) {
+                        tray.subfolder_item.set_checked(!next);
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.status_banner = Some((format!("Setting failed: {e}"), true));
+                        }
+                    }
+                    request_ui_repaint();
+                } else if ev.id == *tray.ctx_menu_item.id() {
+                    let next = tray.ctx_menu_item.is_checked();
+                    let res = if next {
+                        register_context_menu(&exe_path)
+                    } else {
+                        unregister_context_menu()
+                    };
+                    if let Err(e) = res {
+                        tray.ctx_menu_item.set_checked(!next);
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.status_banner = Some((format!("Registry failed: {e}"), true));
+                        }
+                    } else if let Ok(mut st) = shared_state.lock() {
+                        st.registry_dirty = true;
+                    }
+                    request_ui_repaint();
+                } else if ev.id == *tray.autostart_item.id() {
+                    let next = tray.autostart_item.is_checked();
+                    if let Err(e) = set_autostart(&exe_path, next) {
+                        tray.autostart_item.set_checked(!next);
+                        if let Ok(mut st) = shared_state.lock() {
+                            st.status_banner = Some((format!("Autostart failed: {e}"), true));
+                        }
+                    } else if let Ok(mut st) = shared_state.lock() {
+                        st.registry_dirty = true;
+                    }
+                    request_ui_repaint();
+                } else if ev.id == tray.quit_id {
+                    engine.stop();
+                    std::process::exit(0);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    });
 }

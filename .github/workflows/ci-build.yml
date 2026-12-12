@@ -27,14 +27,9 @@ jobs:
         env:
           RUST_LOG: info
         run: cargo test --workspace -- --nocapture
-      - name: Diagnose Windows crash (on failure)
-        if: failure() && matrix.os == 'windows-latest'
-        shell: pwsh
-        run: |
-          cargo tree -p linkjet-windows --target x86_64-pc-windows-msvc | Select-String "windows|winapi|vert" -Context 3,0
 
   build-windows:
-    name: Build Windows GUI Exe
+    name: Build Windows Installer & Exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,13 +39,25 @@ jobs:
         env:
           LINKJET_APP_VERSION: 0.2.${{ github.run_number }}
         run: cargo build --release -p linkjet-windows
-      - name: Prepare artifact
+      - name: Install Inno Setup 6
         shell: pwsh
-        run: Copy-Item "target/release/linkjet.exe" "LinkJet-Windows-x64.exe"
+        run: choco install innosetup -y --no-progress
+      - name: Build Next-Next Windows Installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $iscc = Get-Command ISCC.exe -ErrorAction Stop | Select-Object -ExpandProperty Source
+          }
+          & $iscc "/DAppVersion=0.2.${{ github.run_number }}" "installer\linkjet.iss"
+          Copy-Item "target\release\linkjet.exe" "LinkJet-Windows-x64.exe"
+          Copy-Item "dist\LinkJet-Setup-x64.exe" "LinkJet-Setup-x64.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: LinkJet-Windows-x64
-          path: LinkJet-Windows-x64.exe
+          path: |
+            LinkJet-Setup-x64.exe
+            LinkJet-Windows-x64.exe
           if-no-files-found: error
 
   build-android:
@@ -142,7 +149,7 @@ jobs:
       - name: Prepare APK artifact
         run: cp android-app/app/build/outputs/apk/release/app-release.apk LinkJet-Android-release.apk
 
-      - uses: actions/upload-artifact@v4
+      - uses: upload-artifact@v4
         with:
           name: LinkJet-Android-apk
           path: LinkJet-Android-release.apk
@@ -168,21 +175,33 @@ jobs:
           name: LinkJet-Android-apk
           path: release-assets
 
-      - name: Create GitHub Release with exe and apk
+      - name: Create GitHub Release with Setup Installer, Exe, and APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="v0.2.${{ github.run_number }}"
-          CHANGES=$(git log -n 5 --pretty=format:"- %s")
           cat << EOF > release_notes.md
           ### What's New in LinkJet ${TAG}
-          ${CHANGES}
+          - **Windows Setup Installer (\`LinkJet-Setup-x64.exe\`):** Proper Next -> Next installation wizard with Publisher **Sumit Solanki**, Start Menu/Desktop shortcuts, Context Menu, Autostart, and Clean Uninstaller.
+          - **Redesigned 3-Tab Cockpit UI (Windows & Android):** Dedicated **Transfer**, **History**, and **Settings** tabs with balanced spacing and crisp visual hierarchy.
+          - **5 Live Color Themes:** Switch between Midnight Jet, Solar Amber, Emerald Pulse, Crimson Velocity, and Daylight Crisp (Light Mode) in Settings.
+          - **History Controls & What's New:** Added Clear History button, Open Folder shortcut on Windows, and automatic What's New popup after updates.
+          - **Branded Lightning Icon & Publisher:** Multi-resolution lightning icon embedded into Windows EXE/Installer and Android Adaptive Launcher icons; Publisher set to **Sumit Solanki**.
+
+          ### Bug Fixes
+          - **Tray & Re-Open Fixed:** Re-launching LinkJet or clicking Tray **Open LinkJet Dashboard**, **Send Files**, **Send Folder**, or **Unpair Device** now works reliably even after closing to tray.
+          - **Unpair Fixed:** Unpair Device now cancels active transfers, clears pairing gates, resets UI/shortcuts cleanly, and emits a proper \`Unpaired\` event.
+          - **Pairing PIN Alerting:** Incoming 4-digit PINs automatically wake the Windows dashboard and surface lock-screen-visible alerts on Android (with auto-clear when paired/cancelled).
+          - **Branded Windows Notifications:** Registered LinkJet's own AppUserModelID (\`SumitSolanki.LinkJet\`) with custom icon so notifications say **LinkJet**, never PowerShell.
+          - **Android Reliability:** Added Android 15 FGS timeout handling, Wi-Fi MulticastLock for screen-off discovery, cold-start Direct Share waiting, and non-seekable FD stream spooling for folders.
 
           ### Downloads
-          - **Windows:** \`LinkJet-Windows-x64.exe\` (Pure Rust animated GUI + System Tray + Right-Click menu)
-          - **Android:** \`LinkJet-Android-release.apk\` (Animated UI + Direct Share + In-App File/Folder Send + Auto-Updater)
+          - **Windows Installer (Recommended):** \`LinkJet-Setup-x64.exe\`
+          - **Windows Standalone Executable:** \`LinkJet-Windows-x64.exe\`
+          - **Android Release APK:** \`LinkJet-Android-release.apk\`
           EOF
           gh release create "$TAG" \
+            release-assets/LinkJet-Setup-x64.exe \
             release-assets/LinkJet-Windows-x64.exe \
             release-assets/LinkJet-Android-release.apk \
             --title "LinkJet ${TAG}" \

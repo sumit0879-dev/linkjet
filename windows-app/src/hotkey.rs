@@ -8,7 +8,6 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
 };
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     IFolderView2, IShellBrowser, IShellItem, IShellItemArray, IShellWindows, IWebBrowserApp,
     SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
@@ -18,7 +17,6 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 pub const HOTKEY_SEND_ID: i32 = 1;
 
 pub fn register_global_hotkey(hwnd: HWND) -> bool {
-    // Ctrl + Alt + L (0x4C)
     unsafe { RegisterHotKey(hwnd, HOTKEY_SEND_ID, MOD_CONTROL | MOD_ALT, 0x4C).is_ok() }
 }
 
@@ -29,7 +27,6 @@ pub fn unregister_global_hotkey(hwnd: HWND) {
 }
 
 /// Reads currently selected file/folder paths from the active Windows Explorer window.
-/// Returns empty vec if Explorer is not active or nothing is selected.
 pub fn get_active_explorer_selection() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     unsafe {
@@ -81,6 +78,5 @@ pub fn get_active_explorer_selection() -> Vec<PathBuf> {
             CoUninitialize();
         }
     }
-    let _ = std::mem::size_of::<ITEMIDLIST>();
     paths
 }

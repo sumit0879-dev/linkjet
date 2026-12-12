@@ -19,6 +19,8 @@ fn sanitize_rel_path_blocks_traversal_and_reserved_names() {
     assert!(sanitize_rel_path("CON .txt").is_err());
     assert!(sanitize_rel_path("sub/nul.txt").is_err());
     assert!(sanitize_rel_path("COM1").is_err());
+    assert!(sanitize_rel_path("report.").is_err());
+    assert!(sanitize_rel_path("folder /file.txt").is_err());
     assert!(sanitize_rel_path("").is_err());
 
     let ok = sanitize_rel_path(r"Vacation\2026\photo.jpg").unwrap();

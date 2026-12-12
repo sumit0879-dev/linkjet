@@ -122,7 +122,12 @@ pub fn decode_control_frame(payload: &[u8]) -> Result<ControlMsg> {
     if payload.len() > MAX_CONTROL_FRAME {
         return Err(ProtocolError::FrameTooLarge(payload.len()));
     }
-    Ok(bincode::deserialize(payload)?)
+    use bincode::Options;
+    Ok(bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_CONTROL_FRAME as u64)
+        .deserialize(payload)?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

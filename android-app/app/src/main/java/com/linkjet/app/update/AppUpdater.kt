@@ -2,10 +2,14 @@ package com.linkjet.app.update
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.linkjet.app.BuildConfig
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -60,12 +64,46 @@ object AppUpdater {
         }
     }
 
+    fun fetchReleaseChangelog(tag: String): String? {
+        val url = "https://api.github.com/repos/sumit0879-dev/linkjet/releases/tags/$tag"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "LinkJet-Android-Updater")
+            connectTimeout = 8000
+            readTimeout = 8000
+        }
+        return try {
+            if (conn.responseCode !in 200..299) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(body)
+            json.optString("body", "").takeIf { it.isNotBlank() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun downloadAndPromptInstall(
         context: Context,
         apkUrl: String,
         onProgress: (Float) -> Unit
     ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            val settingsIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(settingsIntent)
+            throw IllegalStateException("Enable 'Install unknown apps' for LinkJet, then tap Download again.")
+        }
+
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+        updatesDir.listFiles()?.forEach { old -> old.delete() }
+        val tmpFile = File(updatesDir, "linkjet-update.apk.tmp")
         val outFile = File(updatesDir, "linkjet-update.apk")
 
         val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
@@ -75,23 +113,50 @@ object AppUpdater {
             readTimeout = 30000
         }
         try {
-            val total = conn.contentLengthLong.coerceAtLeast(1L)
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("APK download failed with HTTP $code")
+            }
+            val total = conn.contentLengthLong
             var downloaded = 0L
             conn.inputStream.use { input ->
-                FileOutputStream(outFile).use { output ->
+                FileOutputStream(tmpFile).use { output ->
                     val buf = ByteArray(65_536)
                     while (true) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         output.write(buf, 0, n)
                         downloaded += n
-                        onProgress((downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                        if (total > 0L) {
+                            onProgress((downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f))
+                        } else {
+                            onProgress(-1f)
+                        }
                     }
                     output.flush()
                 }
             }
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            throw t
         } finally {
             conn.disconnect()
+        }
+
+        // Verify APK ZIP magic header ("PK\x03\x04")
+        val header = ByteArray(4)
+        FileInputStream(tmpFile).use { it.read(header) }
+        if (tmpFile.length() < 512 * 1024 ||
+            header[0] != 'P'.code.toByte() ||
+            header[1] != 'K'.code.toByte()
+        ) {
+            tmpFile.delete()
+            throw IllegalStateException("Downloaded APK appears corrupted.")
+        }
+
+        if (!tmpFile.renameTo(outFile)) {
+            tmpFile.copyTo(outFile, overwrite = true)
+            tmpFile.delete()
         }
 
         val apkUri = FileProvider.getUriForFile(

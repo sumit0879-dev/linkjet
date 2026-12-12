@@ -15,7 +15,23 @@ const RUN_VAL_NAME: &str = "LinkJet";
 
 pub fn is_context_menu_registered() -> bool {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    hkcu.open_subkey_with_flags(SHELL_FILE_KEY, KEY_READ).is_ok()
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let expected = format!("\"{}\" --send \"%1\"", cur_exe.to_string_lossy());
+    for subkey in [SHELL_FILE_KEY, SHELL_DIR_KEY] {
+        let Ok(cmd_key) = hkcu.open_subkey_with_flags(&format!(r"{subkey}\command"), KEY_READ)
+        else {
+            return false;
+        };
+        let Ok(val) = cmd_key.get_value::<String, _>("") else {
+            return false;
+        };
+        if !val.eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn register_context_menu(exe_path: &Path) -> Result<()> {
@@ -26,7 +42,7 @@ pub fn register_context_menu(exe_path: &Path) -> Result<()> {
     for subkey in [SHELL_FILE_KEY, SHELL_DIR_KEY] {
         let (key, _) = hkcu.create_subkey_with_flags(subkey, KEY_WRITE)?;
         key.set_value("", &"Send via LinkJet")?;
-        key.set_value("Icon", &exe_str)?;
+        key.set_value("Icon", &format!("{exe_str},0"))?;
 
         let (cmd_key, _) = hkcu.create_subkey_with_flags(&format!(r"{subkey}\command"), KEY_WRITE)?;
         cmd_key.set_value("", &cmd)?;
@@ -70,7 +86,7 @@ pub fn add_firewall_rules() {
     let verb = wide("runas");
     let file = wide("cmd.exe");
     let params = wide(
-        r#"/C netsh advfirewall firewall add rule name="LinkJet-TCP" dir=in action=allow protocol=TCP localport=48556 & netsh advfirewall firewall add rule name="LinkJet-UDP" dir=in action=allow protocol=UDP localport=48555"#,
+        r#"/C netsh advfirewall firewall delete rule name="LinkJet-TCP" >nul 2>&1 & netsh advfirewall firewall delete rule name="LinkJet-UDP" >nul 2>&1 & netsh advfirewall firewall add rule name="LinkJet-TCP" dir=in action=allow profile=private protocol=TCP localport=48556 & netsh advfirewall firewall add rule name="LinkJet-UDP" dir=in action=allow profile=private protocol=UDP localport=48555"#,
     );
     unsafe {
         let _ = ShellExecuteW(

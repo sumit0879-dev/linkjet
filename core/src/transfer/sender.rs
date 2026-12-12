@@ -81,10 +81,14 @@ fn walk_dir(dir: &Path, rel_prefix: &Path, out: &mut Vec<SendSource>) -> Result<
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let rel = rel_prefix.join(entry.file_name());
-        if path.is_dir() {
+        if meta.is_dir() {
             walk_dir(&path, &rel, out)?;
-        } else if path.is_file() {
+        } else if meta.is_file() {
             out.push(SendSource::FilePath {
                 abs_path: path,
                 rel_path: rel,
@@ -114,6 +118,32 @@ pub async fn send_transfer_with_cancel(
     reporter: Option<Arc<dyn ProgressReporter>>,
     external_cancel: Option<watch::Receiver<bool>>,
 ) -> Result<[u8; 16]> {
+    let mut transfer_id = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut transfer_id);
+    send_transfer_with_id_and_cancel(
+        transfer_id,
+        peer_addr,
+        peer_fp,
+        client_cfg,
+        hooks,
+        sources,
+        reporter,
+        external_cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_transfer_with_id_and_cancel(
+    transfer_id: [u8; 16],
+    peer_addr: SocketAddr,
+    peer_fp: [u8; 32],
+    client_cfg: Arc<ClientConfig>,
+    hooks: Arc<dyn crate::net_utils::NetworkHooks>,
+    sources: Vec<SendSource>,
+    reporter: Option<Arc<dyn ProgressReporter>>,
+    external_cancel: Option<watch::Receiver<bool>>,
+) -> Result<[u8; 16]> {
     if sources.is_empty() {
         return Err(anyhow!("no files to send"));
     }
@@ -134,13 +164,13 @@ pub async fn send_transfer_with_cancel(
         });
     }
 
-    let mut transfer_id = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut transfer_id);
-
     let mut prepared = Vec::with_capacity(sources.len());
     let mut total_bytes = 0u64;
 
     for (idx, src) in sources.into_iter().enumerate() {
+        if *local_cancel_rx.borrow() {
+            return Err(anyhow!("Transfer cancelled by user"));
+        }
         match src {
             SendSource::FilePath { abs_path, rel_path } => {
                 let meta_fs = std::fs::metadata(&abs_path)?;
@@ -195,14 +225,16 @@ pub async fn send_transfer_with_cancel(
         }
     }
 
-    let (mut ctrl_tls, _) = connect_tls(
-        peer_addr,
-        client_cfg.clone(),
-        Some(peer_fp),
-        false,
-        hooks.as_ref(),
-    )
-    .await?;
+    let (mut ctrl_tls, _) = tokio::select! {
+        _ = local_cancel_rx.changed() => return Err(anyhow!("Transfer cancelled by user")),
+        res = connect_tls(
+            peer_addr,
+            client_cfg.clone(),
+            Some(peer_fp),
+            false,
+            hooks.as_ref(),
+        ) => res?,
+    };
     ctrl_tls.write_all(&[STREAM_ROLE_CONTROL]).await?;
     ctrl_tls.flush().await?;
 
@@ -214,15 +246,21 @@ pub async fn send_transfer_with_cancel(
     write_control_msg(&mut ctrl_tls, &ControlMsg::TransferOffer(offer)).await?;
     tracing::info!("sender: TransferOffer sent");
 
-    let accept = match read_control_msg(&mut ctrl_tls).await? {
-        ControlMsg::TransferAccept(a) => {
-            tracing::info!("sender: TransferAccept received");
-            a
+    let accept = tokio::select! {
+        _ = local_cancel_rx.changed() => {
+            let _ = write_control_msg(&mut ctrl_tls, &ControlMsg::TransferCancelled { transfer_id }).await;
+            return Err(anyhow!("Transfer cancelled by user"));
         }
-        ControlMsg::TransferRejected { reason, .. } => {
-            return Err(anyhow!("transfer rejected: {reason:?}"));
+        msg = read_control_msg(&mut ctrl_tls) => match msg? {
+            ControlMsg::TransferAccept(a) => {
+                tracing::info!("sender: TransferAccept received");
+                a
+            }
+            ControlMsg::TransferRejected { reason, .. } => {
+                return Err(anyhow!("transfer rejected: {reason:?}"));
+            }
+            other => return Err(anyhow!("unexpected reply to TransferOffer: {other:?}")),
         }
-        other => return Err(anyhow!("unexpected reply to TransferOffer: {other:?}")),
     };
 
     let mut queue = VecDeque::new();
@@ -355,6 +393,7 @@ pub async fn send_transfer_with_cancel(
     let shared_queue = Arc::new(Mutex::new(queue));
     let prepared_arc = Arc::new(prepared);
     let bytes_sent = Arc::new(AtomicU64::new(pre_done_bytes));
+    let session_bytes_sent = Arc::new(AtomicU64::new(0));
     let started_at = Instant::now();
 
     let num_streams = DEFAULT_STREAMS.min(total_bytes.div_ceil(CHUNK_SIZE as u64).max(1) as usize);
@@ -367,6 +406,7 @@ pub async fn send_transfer_with_cancel(
         let prepared = prepared_arc.clone();
         let pacer = pacer.clone();
         let bytes_sent = bytes_sent.clone();
+        let session_bytes_sent = session_bytes_sent.clone();
         let reporter = reporter.clone();
         let mut cancel_rx = local_cancel_rx.clone();
 
@@ -443,8 +483,10 @@ pub async fn send_transfer_with_cancel(
                 }
 
                 let total_done = bytes_sent.fetch_add(len as u64, Ordering::AcqRel) + len as u64;
+                let session_done =
+                    session_bytes_sent.fetch_add(len as u64, Ordering::AcqRel) + len as u64;
                 if let Some(ref rep) = reporter {
-                    let bps = total_done as f64 / started_at.elapsed().as_secs_f64().max(0.001);
+                    let bps = session_done as f64 / started_at.elapsed().as_secs_f64().max(0.01);
                     rep.on_progress(transfer_id, total_done, total_bytes, bps);
                 }
             }
