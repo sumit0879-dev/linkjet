@@ -1,4 +1,4 @@
-name: LinkJet CI/CD Build
+name: LinkJet CI/CD Build & Release
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   test-core:
@@ -26,13 +29,15 @@ jobs:
         run: cargo test --workspace -- --nocapture
 
   build-windows:
-    name: Build Windows Tray Exe
+    name: Build Windows GUI Exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release linkjet.exe
+        env:
+          LINKJET_APP_VERSION: 0.2.${{ github.run_number }}
         run: cargo build --release -p linkjet-windows
       - name: Prepare artifact
         shell: pwsh
@@ -89,27 +94,45 @@ jobs:
             -o android-app/app/src/main/jniLibs \
             build --release -p linkjet-core
 
-      - name: Generate release signing keystore
+      - name: Configure release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          keytool -genkeypair -v \
-            -keystore android-app/release.keystore \
-            -alias linkjet \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass linkjetci -keypass linkjetci \
-            -dname "CN=LinkJet, OU=CI, O=LinkJet, L=Local, S=Local, C=IN"
-          cat << 'EOF' > android-app/keystore.properties
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > android-app/release.keystore
+            cat << EOF > android-app/keystore.properties
+          storeFile=release.keystore
+          storePassword=${KEYSTORE_PASS}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASS}
+          EOF
+          else
+            keytool -genkeypair -v \
+              -keystore android-app/release.keystore \
+              -alias linkjet \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass linkjetci -keypass linkjetci \
+              -dname "CN=LinkJet, OU=CI, O=LinkJet, L=Local, S=Local, C=IN"
+            cat << 'EOF' > android-app/keystore.properties
           storeFile=release.keystore
           storePassword=linkjetci
           keyAlias=linkjet
           keyPassword=linkjetci
           EOF
+          fi
 
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
 
       - name: Build Android release APK
-        run: gradle -p android-app assembleRelease --no-daemon
+        run: |
+          gradle -p android-app assembleRelease --no-daemon \
+            -PlinkjetVersionName=0.2.${{ github.run_number }} \
+            -PlinkjetVersionCode=${{ github.run_number }}
 
       - name: Prepare APK artifact
         run: cp android-app/app/build/outputs/apk/release/app-release.apk LinkJet-Android-release.apk
@@ -119,3 +142,44 @@ jobs:
           name: LinkJet-Android-apk
           path: LinkJet-Android-release.apk
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [test-core, build-windows, build-android]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: LinkJet-Windows-x64
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: LinkJet-Android-apk
+          path: release-assets
+
+      - name: Create GitHub Release with exe and apk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v0.2.${{ github.run_number }}"
+          CHANGES=$(git log -n 5 --pretty=format:"- %s")
+          cat << EOF > release_notes.md
+          ### What's New in LinkJet ${TAG}
+          ${CHANGES}
+
+          ### Downloads
+          - **Windows:** \`LinkJet-Windows-x64.exe\` (Pure Rust animated GUI + System Tray + Right-Click menu)
+          - **Android:** \`LinkJet-Android-release.apk\` (Animated UI + Direct Share + In-App File/Folder Send + Auto-Updater)
+          EOF
+          gh release create "$TAG" \
+            release-assets/LinkJet-Windows-x64.exe \
+            release-assets/LinkJet-Android-release.apk \
+            --title "LinkJet ${TAG}" \
+            --notes-file release_notes.md \
+            --latest
