@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
@@ -260,20 +260,21 @@ async fn handle_control_stream(
             }
             ControlMsg::PairRequest(req) => {
                 // Strictly 1-to-1: refuse pairing if already paired with a different device
-                if let Ok(cfg) = app_cfg.lock() {
-                    if let Some(ref existing) = cfg.trusted_peer {
-                        if existing.cert_fingerprint != peer_fp {
-                            write_control_msg(
-                                &mut tls,
-                                &ControlMsg::PairResult(PairResult {
-                                    accepted: false,
-                                    reason: Some("Already paired with another device. Unpair first.".to_string()),
-                                }),
-                            )
-                            .await?;
-                            break;
-                        }
-                    }
+                let already_paired_other = app_cfg
+                    .lock()
+                    .ok()
+                    .and_then(|cfg| cfg.trusted_peer.as_ref().map(|e| e.cert_fingerprint != peer_fp))
+                    .unwrap_or(false);
+                if already_paired_other {
+                    write_control_msg(
+                        &mut tls,
+                        &ControlMsg::PairResult(PairResult {
+                            accepted: false,
+                            reason: Some("Already paired with another device. Unpair first.".to_string()),
+                        }),
+                    )
+                    .await?;
+                    break;
                 }
 
                 let pin = generate_pin();
@@ -333,22 +334,34 @@ async fn handle_control_stream(
                             platform,
                             cert_fingerprint: peer_fp,
                         };
-                        if let Ok(mut cfg) = app_cfg.lock() {
-                            if let Some(ref existing) = cfg.trusted_peer {
-                                if existing.cert_fingerprint != peer_fp {
-                                    write_control_msg(
-                                        &mut tls,
-                                        &ControlMsg::PairResult(PairResult {
-                                            accepted: false,
-                                            reason: Some("Already paired with another device".to_string()),
-                                        }),
-                                    )
-                                    .await?;
-                                    break;
+                        let conflict = {
+                            if let Ok(mut cfg) = app_cfg.lock() {
+                                if cfg
+                                    .trusted_peer
+                                    .as_ref()
+                                    .map(|e| e.cert_fingerprint != peer_fp)
+                                    .unwrap_or(false)
+                                {
+                                    true
+                                } else {
+                                    cfg.trusted_peer = Some(trusted.clone());
+                                    let _ = cfg_store.save(&cfg);
+                                    false
                                 }
+                            } else {
+                                false
                             }
-                            cfg.trusted_peer = Some(trusted.clone());
-                            let _ = cfg_store.save(&cfg);
+                        };
+                        if conflict {
+                            write_control_msg(
+                                &mut tls,
+                                &ControlMsg::PairResult(PairResult {
+                                    accepted: false,
+                                    reason: Some("Already paired with another device".to_string()),
+                                }),
+                            )
+                            .await?;
+                            break;
                         }
                         callbacks.on_peer_paired(trusted);
                         write_control_msg(

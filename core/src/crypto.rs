@@ -354,6 +354,7 @@ pub struct TlsConfigPair {
     pub client: Arc<ClientConfig>,
 }
 
+#[allow(deprecated)]
 pub fn build_tls_configs(identity: &DeviceIdentity) -> Result<TlsConfigPair> {
     ensure_crypto_provider();
     let verifier = Arc::new(TofuCertVerifier::new());
