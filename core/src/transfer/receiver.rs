@@ -54,7 +54,7 @@ struct ActiveFileEntry {
     all_chunks_done: Notify,
 }
 
-struct ActiveIncomingTransfer {
+pub(crate) struct ActiveIncomingTransfer {
     transfer_id: [u8; 16],
     total_bytes: u64,
     bytes_received: AtomicU64,
@@ -176,13 +176,13 @@ impl TransferServer {
         self.local_addr
     }
 
-    pub fn active_transfers_handle(
+    pub(crate) fn active_transfers_handle(
         &self,
     ) -> Arc<tokio::sync::Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>> {
         self.active_transfers.clone()
     }
 
-    pub fn cancel_in_map(
+    pub(crate) fn cancel_in_map(
         map: &HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>,
     ) -> bool {
         let mut any = false;
