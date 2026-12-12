@@ -29,7 +29,9 @@ fn main() -> anyhow::Result<()> {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{
+        GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -107,6 +109,15 @@ fn main() -> anyhow::Result<()> {
         let _ = batch_tx.send(p);
     }
 
+    unsafe extern "system" fn hotkey_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
     // Background thread for global Ctrl+Alt+L hotkey
     {
         let btx = batch_tx.clone();
@@ -117,7 +128,7 @@ fn main() -> anyhow::Result<()> {
                 .chain(std::iter::once(0))
                 .collect();
             let wc = WNDCLASSW {
-                lpfnWndProc: Some(DefWindowProcW),
+                lpfnWndProc: Some(hotkey_wnd_proc),
                 hInstance: hinstance.into(),
                 lpszClassName: PCWSTR(cls.as_ptr()),
                 ..Default::default()

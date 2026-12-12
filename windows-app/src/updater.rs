@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Result};
+#[cfg(windows)]
 use serde::Deserialize;
-use std::io::Read;
+#[cfg(windows)]
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 pub const APP_VERSION: &str = match option_env!("LINKJET_APP_VERSION") {
@@ -16,12 +18,14 @@ pub struct ReleaseInfo {
     pub exe_download_url: String,
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
 }
 
+#[cfg(windows)]
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
@@ -46,6 +50,7 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     parse_semver_tuple(latest) > parse_semver_tuple(current)
 }
 
+#[cfg(windows)]
 pub fn check_latest_release() -> Result<Option<ReleaseInfo>> {
     let url = "https://api.github.com/repos/sumit0879-dev/linkjet/releases/latest";
     let resp: GhRelease = ureq::get(url)
@@ -77,6 +82,12 @@ pub fn check_latest_release() -> Result<Option<ReleaseInfo>> {
     }))
 }
 
+#[cfg(not(windows))]
+pub fn check_latest_release() -> Result<Option<ReleaseInfo>> {
+    Err(anyhow!("Self-update is only supported on Windows"))
+}
+
+#[cfg(windows)]
 pub fn download_and_launch_self_update(download_url: &str, current_exe: PathBuf) -> Result<()> {
     let tmp_exe = std::env::temp_dir().join("LinkJet-update.exe");
     let resp = ureq::get(download_url)
@@ -92,7 +103,6 @@ pub fn download_and_launch_self_update(download_url: &str, current_exe: PathBuf)
         if n == 0 {
             break;
         }
-        use std::io::Write;
         out.write_all(&buf[..n])?;
     }
     out.flush()?;
@@ -104,17 +114,19 @@ pub fn download_and_launch_self_update(download_url: &str, current_exe: PathBuf)
         "timeout /t 2 /nobreak >nul & move /Y \"{tmp_str}\" \"{cur_str}\" & start \"\" \"{cur_str}\""
     );
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", &script])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("cmd.exe")
+        .args(["/C", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
 
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn download_and_launch_self_update(_download_url: &str, _current_exe: PathBuf) -> Result<()> {
+    Err(anyhow!("Self-update is only supported on Windows"))
 }
 
 #[cfg(test)]

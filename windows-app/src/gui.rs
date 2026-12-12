@@ -5,7 +5,7 @@ use crate::context_menu::{
 use crate::pairing_ui::{
     pick_files_fallback_dialog, pick_folder_to_send_dialog, pick_save_folder_dialog,
 };
-use crate::tray::{create_tray, generate_logo_rgba, SharedUiState, TrayHandle};
+use crate::tray::{create_tray, generate_logo_rgba, ActiveTransferUi, SharedUiState, TrayHandle};
 use crate::updater::{
     check_latest_release, download_and_launch_self_update, ReleaseInfo, APP_VERSION,
 };
@@ -626,7 +626,7 @@ fn configure_style(ctx: &egui::Context) {
 fn card_frame() -> Frame {
     Frame::none()
         .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
         .rounding(Rounding::same(14.0))
         .inner_margin(Margin::same(14.0))
 }
@@ -649,7 +649,7 @@ fn draw_header(ui: &mut egui::Ui, time: f64, peer_online: Option<bool>, transfer
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(16.0), Color32::from_rgb(18, 26, 54));
-    p.rect_stroke(rect, Rounding::same(16.0), Stroke::new(1.0, CARD_BORDER));
+    p.rect_stroke(rect, Rounding::same(16.0), Stroke::new(1.0_f32, CARD_BORDER));
 
     // Animated radar orb on left
     let center = Pos2::new(rect.min.x + 34.0, rect.center().y);
@@ -667,7 +667,10 @@ fn draw_header(ui: &mut egui::Ui, time: f64, peer_online: Option<bool>, transfer
         p.circle_stroke(
             center,
             radius,
-            Stroke::new(1.8, Color32::from_rgba_unmultiplied(orb_col.r(), orb_col.g(), orb_col.b(), alpha)),
+            Stroke::new(
+                1.8_f32,
+                Color32::from_rgba_unmultiplied(orb_col.r(), orb_col.g(), orb_col.b(), alpha),
+            ),
         );
     }
     p.circle_filled(center, 9.0, orb_col);
