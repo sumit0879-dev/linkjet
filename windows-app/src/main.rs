@@ -1,9 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod ipc;
+pub mod updater;
 
 #[cfg(windows)]
 mod context_menu;
+#[cfg(windows)]
+mod gui;
 #[cfg(windows)]
 mod hotkey;
 #[cfg(windows)]
@@ -27,7 +30,12 @@ fn main() -> anyhow::Result<()> {
     use std::time::Duration;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+        TranslateMessage, MSG, WNDCLASSW, WM_HOTKEY, WS_OVERLAPPED,
+    };
 
     let args: Vec<String> = std::env::args().collect();
     let mut send_paths: Vec<PathBuf> = Vec::new();
@@ -45,7 +53,6 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Ensure single tray daemon instance
     let mutex_name: Vec<u16> = OsStr::new("Local\\LinkJetSingleInstanceMutex")
         .encode_wide()
         .chain(std::iter::once(0))
@@ -71,10 +78,9 @@ fn main() -> anyhow::Result<()> {
     let data_dir = proj.data_local_dir().to_path_buf();
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
 
-    let dirty_status = Arc::new(Mutex::new(false));
-    let sink = Arc::new(tray::TraySink {
-        engine: Mutex::new(None),
-        dirty_status: dirty_status.clone(),
+    let shared_state = Arc::new(Mutex::new(tray::SharedUiState::default()));
+    let sink = Arc::new(tray::GuiEventSink {
+        state: shared_state.clone(),
     });
 
     let engine = LinkJetEngine::new(
@@ -83,21 +89,15 @@ fn main() -> anyhow::Result<()> {
         Platform::Windows,
         Arc::new(DefaultNetworkHooks),
         None,
-        sink.clone(),
+        sink,
     )?;
-    *sink.engine.lock().unwrap() = Some(engine.clone());
     engine.start()?;
 
-    if engine.get_config().save_dir.is_none() {
-        notify::show_toast(
-            "LinkJet Ready",
-            "Right-click the LinkJet tray icon to pick your Save Folder.",
-        );
-    }
-
     let engine_for_batch = engine.clone();
+    let state_for_batch = shared_state.clone();
     let batch_tx = ipc::spawn_path_batcher(Duration::from_millis(250), move |paths| {
         if let Err(e) = engine_for_batch.send_paths(paths) {
+            state_for_batch.lock().unwrap().status_banner = Some((e.to_string(), true));
             notify::show_toast("LinkJet Send Error", &e.to_string());
         }
     });
@@ -107,10 +107,63 @@ fn main() -> anyhow::Result<()> {
         let _ = batch_tx.send(p);
     }
 
-    tray::run_tray_event_loop(engine, dirty_status, exe_path, batch_tx)
+    // Background thread for global Ctrl+Alt+L hotkey
+    {
+        let btx = batch_tx.clone();
+        std::thread::spawn(move || unsafe {
+            let hinstance = GetModuleHandleW(None).unwrap_or_default();
+            let cls: Vec<u16> = OsStr::new("LinkJetHotkeyWnd")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            if let Ok(hwnd) = CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinstance,
+                None,
+            ) {
+                let _ = hotkey::register_global_hotkey(hwnd);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == hotkey::HOTKEY_SEND_ID {
+                        let selected = hotkey::get_active_explorer_selection();
+                        if !selected.is_empty() {
+                            for p in selected {
+                                let _ = btx.send(p);
+                            }
+                        } else if let Some(files) = pairing_ui::pick_files_fallback_dialog() {
+                            for p in files {
+                                let _ = btx.send(p);
+                            }
+                        }
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                hotkey::unregister_global_hotkey(hwnd);
+            }
+        });
+    }
+
+    gui::LinkJetGuiApp::run(engine, shared_state, exe_path, batch_tx)
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("linkjet-windows is a Windows-only tray daemon");
+    eprintln!("linkjet-windows is a Windows-only desktop app");
 }

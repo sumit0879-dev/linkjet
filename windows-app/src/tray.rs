@@ -1,32 +1,37 @@
-use crate::context_menu::{
-    add_firewall_rules, is_autostart_enabled, is_context_menu_registered, register_context_menu,
-    set_autostart, unregister_context_menu,
-};
-use crate::hotkey::{get_active_explorer_selection, register_global_hotkey, unregister_global_hotkey, HOTKEY_SEND_ID};
+use crate::context_menu::{is_autostart_enabled, is_context_menu_registered};
 use crate::notify::show_toast;
-use crate::pairing_ui::{
-    pick_files_fallback_dialog, pick_save_folder_dialog, prompt_pin_input_dialog,
-    show_pin_display_dialog,
-};
 use anyhow::Result;
 use linkjet_core::transfer::{CoreEvent, CoreEventSink, LinkJetEngine};
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
-    RegisterClassW, SetTimer, TranslateMessage, MSG, WM_DESTROY, WM_HOTKEY, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPED,
-};
+use uuid::Uuid;
 
-fn build_tray_icon_rgba() -> Icon {
-    // 32x32 crisp cyan/blue LinkJet diamond-bolt badge
+#[derive(Debug, Clone)]
+pub struct ActiveTransferUi {
+    pub transfer_id: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub outgoing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PinPromptUi {
+    pub session_id: Uuid,
+    pub peer_name: String,
+    pub display_pin: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SharedUiState {
+    pub show_window_requested: bool,
+    pub active_transfer: Option<ActiveTransferUi>,
+    pub pin_prompt: Option<PinPromptUi>,
+    pub status_banner: Option<(String, bool)>, // (message, is_error)
+}
+
+pub fn generate_logo_rgba() -> (Vec<u8>, u32, u32) {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
     for y in 0..size {
@@ -35,14 +40,14 @@ fn build_tray_icon_rgba() -> Icon {
             let dy = y as f32 - 15.5;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = (y * size + x) * 4;
-            if dist <= 14.0 {
-                // Deep teal-blue gradient circle
-                rgba[idx] = 14;
-                rgba[idx + 1] = (140 + (y * 3).min(70)) as u8;
-                rgba[idx + 2] = 245;
+            if dist <= 14.2 {
+                // Cyan -> Electric Indigo vibrant gradient
+                let t = (x + y) as f32 / 62.0;
+                rgba[idx] = (14.0 + t * 110.0) as u8;
+                rgba[idx + 1] = (210.0 - t * 115.0) as u8;
+                rgba[idx + 2] = 255;
                 rgba[idx + 3] = 255;
             }
-            // Inner white lightning/arrow motif
             let in_top = (7..=16).contains(&y) && (16 - (y - 7)..=18 - (y - 7) / 2).contains(&x);
             let in_bot = (15..=24).contains(&y) && (14 + (y - 15) / 2..=22 - (y - 15)).contains(&x);
             if in_top || in_bot {
@@ -53,59 +58,88 @@ fn build_tray_icon_rgba() -> Icon {
             }
         }
     }
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid 32x32 RGBA icon")
+    (rgba, size as u32, size as u32)
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+pub struct GuiEventSink {
+    pub state: Arc<Mutex<SharedUiState>>,
 }
 
-pub struct TraySink {
-    pub engine: Mutex<Option<Arc<LinkJetEngine>>>,
-    pub dirty_status: Arc<Mutex<bool>>,
-}
-
-impl CoreEventSink for TraySink {
+impl CoreEventSink for GuiEventSink {
     fn on_event(&self, event: CoreEvent) {
+        let mut st = self.state.lock().unwrap();
         match event {
-            CoreEvent::PeerDiscovered(p) => {
-                *self.dirty_status.lock().unwrap() = true;
-                tracing::info!("Discovered peer: {} ({})", p.device_name, p.ip);
-            }
-            CoreEvent::PeerLost(_) => {
-                *self.dirty_status.lock().unwrap() = true;
-            }
-            CoreEvent::PairingPinDisplay { peer_name, pin, .. } => {
-                show_pin_display_dialog(peer_name, pin);
+            CoreEvent::PairingPinDisplay {
+                session_id,
+                peer_name,
+                pin,
+            } => {
+                st.pin_prompt = Some(PinPromptUi {
+                    session_id,
+                    peer_name,
+                    display_pin: Some(pin),
+                });
+                st.show_window_requested = true;
             }
             CoreEvent::PairingPinInputRequired {
                 session_id,
                 peer_name,
             } => {
-                let eng_opt = self.engine.lock().unwrap().clone();
-                std::thread::spawn(move || {
-                    if let Some(pin) = prompt_pin_input_dialog(peer_name) {
-                        if let Some(eng) = eng_opt {
-                            let _ = eng.submit_pair_pin(session_id, pin);
-                        }
-                    }
+                st.pin_prompt = Some(PinPromptUi {
+                    session_id,
+                    peer_name,
+                    display_pin: None,
                 });
+                st.show_window_requested = true;
             }
             CoreEvent::PairingCompleted(p) => {
-                *self.dirty_status.lock().unwrap() = true;
+                st.pin_prompt = None;
+                st.status_banner = Some((format!("Paired with {}", p.device_name), false));
                 show_toast("LinkJet Paired", &format!("Trusted device: {}", p.device_name));
             }
             CoreEvent::PairingFailed(reason) => {
+                st.pin_prompt = None;
+                st.status_banner = Some((format!("Pairing failed: {reason}"), true));
                 show_toast("LinkJet Pairing Failed", &reason);
             }
             CoreEvent::DestinationNotConfigured => {
+                st.status_banner = Some((
+                    "Pick a Save Folder first to accept incoming files.".to_string(),
+                    true,
+                ));
+                st.show_window_requested = true;
                 show_toast(
                     "LinkJet: Select Save Folder",
-                    "Incoming transfer paused: right-click LinkJet tray icon -> Select Save Folder.",
+                    "Open LinkJet to choose your Save Folder.",
                 );
+            }
+            CoreEvent::TransferStarted {
+                transfer_id,
+                total_bytes,
+                outgoing,
+            } => {
+                st.active_transfer = Some(ActiveTransferUi {
+                    transfer_id,
+                    bytes_done: 0,
+                    total_bytes,
+                    speed_bps: 0.0,
+                    outgoing,
+                });
+            }
+            CoreEvent::TransferProgress {
+                transfer_id,
+                bytes_done,
+                total_bytes,
+                speed_bps,
+                outgoing,
+            } => {
+                st.active_transfer = Some(ActiveTransferUi {
+                    transfer_id,
+                    bytes_done,
+                    total_bytes,
+                    speed_bps,
+                    outgoing,
+                });
             }
             CoreEvent::FileCommitted {
                 file_name,
@@ -117,10 +151,25 @@ impl CoreEventSink for TraySink {
                     &format!("{file_name}\nSaved to: {final_path}"),
                 );
             }
-            CoreEvent::TransferCompleted { outgoing: true, .. } => {
-                show_toast("LinkJet Transfer Complete", "All files sent successfully.");
+            CoreEvent::TransferCompleted { outgoing, .. } => {
+                st.active_transfer = None;
+                let msg = if outgoing {
+                    "All files sent successfully!"
+                } else {
+                    "Files received and verified!"
+                };
+                st.status_banner = Some((msg.to_string(), false));
+                if outgoing {
+                    show_toast("LinkJet Transfer Complete", msg);
+                }
+            }
+            CoreEvent::TransferCancelled { .. } => {
+                st.active_transfer = None;
+                st.status_banner = Some(("Transfer cancelled.".to_string(), false));
             }
             CoreEvent::TransferError(msg) => {
+                st.active_transfer = None;
+                st.status_banner = Some((format!("Transfer error: {msg}"), true));
                 show_toast("LinkJet Transfer Error", &msg);
             }
             _ => {}
@@ -128,36 +177,27 @@ impl CoreEventSink for TraySink {
     }
 }
 
-struct MenuIds {
-    send_files: MenuId,
-    pair: MenuId,
-    unpair: MenuId,
-    save_dir: MenuId,
-    subfolder: MenuId,
-    ctx_menu: MenuId,
-    autostart: MenuId,
-    firewall: MenuId,
-    quit: MenuId,
+pub struct TrayHandle {
+    pub _tray: TrayIcon,
+    pub open_id: MenuId,
+    pub send_files_id: MenuId,
+    pub send_folder_id: MenuId,
+    pub unpair_id: MenuId,
+    pub subfolder_item: CheckMenuItem,
+    pub ctx_menu_item: CheckMenuItem,
+    pub autostart_item: CheckMenuItem,
+    pub quit_id: MenuId,
 }
 
-pub fn run_tray_event_loop(
-    engine: Arc<LinkJetEngine>,
-    dirty_status: Arc<Mutex<bool>>,
-    exe_path: PathBuf,
-    batch_tx: std::sync::mpsc::Sender<PathBuf>,
-) -> Result<()> {
+pub fn create_tray(engine: &LinkJetEngine) -> Result<TrayHandle> {
     let cfg = engine.get_config();
-    let status_text = format_status_text(&engine);
+    let (rgba, w, h) = generate_logo_rgba();
+    let icon = Icon::from_rgba(rgba, w, h)?;
 
-    let status_item = MenuItem::new(&status_text, false, None);
+    let open_item = MenuItem::new("Open LinkJet Dashboard", true, None);
     let send_files_item = MenuItem::new("Send Files (Ctrl+Alt+L)...", true, None);
-    let pair_item = MenuItem::new("Pair Discovered Phone", true, None);
+    let send_folder_item = MenuItem::new("Send Folder...", true, None);
     let unpair_item = MenuItem::new("Unpair Device", true, None);
-    let save_dir_item = MenuItem::new(
-        format_save_dir_label(cfg.save_dir.as_deref()),
-        true,
-        None,
-    );
     let subfolder_item = CheckMenuItem::new(
         "Save inside \"LinkJet\" subfolder",
         true,
@@ -170,220 +210,39 @@ pub fn run_tray_event_loop(
         is_context_menu_registered(),
         None,
     );
-    let autostart_item = CheckMenuItem::new(
-        "Start with Windows",
-        true,
-        is_autostart_enabled(),
-        None,
-    );
-    let firewall_item = MenuItem::new("Allow Windows Firewall Ports", true, None);
+    let autostart_item = CheckMenuItem::new("Start with Windows", true, is_autostart_enabled(), None);
     let quit_item = MenuItem::new("Quit LinkJet", true, None);
 
     let menu = Menu::new();
     menu.append_items(&[
-        &status_item,
+        &open_item,
         &PredefinedMenuItem::separator(),
         &send_files_item,
-        &pair_item,
+        &send_folder_item,
         &unpair_item,
         &PredefinedMenuItem::separator(),
-        &save_dir_item,
         &subfolder_item,
         &ctx_menu_item,
         &autostart_item,
-        &firewall_item,
         &PredefinedMenuItem::separator(),
         &quit_item,
     ])?;
 
-    let ids = MenuIds {
-        send_files: send_files_item.id().clone(),
-        pair: pair_item.id().clone(),
-        unpair: unpair_item.id().clone(),
-        save_dir: save_dir_item.id().clone(),
-        subfolder: subfolder_item.id().clone(),
-        ctx_menu: ctx_menu_item.id().clone(),
-        autostart: autostart_item.id().clone(),
-        firewall: firewall_item.id().clone(),
-        quit: quit_item.id().clone(),
-    };
-
-    let _tray: TrayIcon = TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("LinkJet - Always-Ready LAN Transfer")
-        .with_icon(build_tray_icon_rgba())
+        .with_tooltip("LinkJet - Fast LAN Transfer")
+        .with_icon(icon)
         .build()?;
 
-    unsafe extern "system" fn hidden_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match msg {
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-
-    let hwnd = unsafe {
-        let hinstance = GetModuleHandleW(None)?;
-        let cls = to_wide("LinkJetHiddenMsgWindow");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(hidden_wnd_proc),
-            hInstance: hinstance.into(),
-            lpszClassName: PCWSTR(cls.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
-        CreateWindowExW(
-            Default::default(),
-            PCWSTR(cls.as_ptr()),
-            PCWSTR::null(),
-            WS_OVERLAPPED,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            hinstance,
-            None,
-        )?
-    };
-
-    let _ = register_global_hotkey(hwnd);
-    unsafe {
-        let _ = SetTimer(hwnd, 1, 100, None);
-    }
-
-    let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
-        if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_SEND_ID {
-            let selected = get_active_explorer_selection();
-            if !selected.is_empty() {
-                for p in selected {
-                    let _ = batch_tx.send(p);
-                }
-            } else {
-                let btx = batch_tx.clone();
-                std::thread::spawn(move || {
-                    if let Some(files) = pick_files_fallback_dialog() {
-                        for p in files {
-                            let _ = btx.send(p);
-                        }
-                    }
-                });
-            }
-        } else if msg.message == WM_TIMER {
-            if let Ok(mut dirty) = dirty_status.try_lock() {
-                if *dirty {
-                    *dirty = false;
-                    status_item.set_text(format_status_text(&engine));
-                }
-            }
-
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                if ev.id == ids.quit {
-                    engine.stop();
-                    unregister_global_hotkey(hwnd);
-                    unsafe {
-                        let _ = KillTimer(hwnd, 1);
-                        PostQuitMessage(0);
-                    }
-                    break;
-                } else if ev.id == ids.send_files {
-                    let btx = batch_tx.clone();
-                    std::thread::spawn(move || {
-                        if let Some(files) = pick_files_fallback_dialog() {
-                            for p in files {
-                                let _ = btx.send(p);
-                            }
-                        }
-                    });
-                } else if ev.id == ids.pair {
-                    engine.trigger_discovery();
-                    let peers = engine.get_discovered_peers();
-                    if let Some(peer) = peers.into_iter().next() {
-                        if let Err(e) = engine.start_pairing(peer.device_id) {
-                            show_toast("LinkJet Pairing", &e.to_string());
-                        }
-                    } else {
-                        show_toast(
-                            "LinkJet Discovery",
-                            "No phone found yet. Ensure Hotspot/Wi-Fi is connected and LinkJet is open on Android.",
-                        );
-                    }
-                } else if ev.id == ids.unpair {
-                    let _ = engine.unpair();
-                    status_item.set_text(format_status_text(&engine));
-                    show_toast("LinkJet", "Device unpaired.");
-                } else if ev.id == ids.save_dir {
-                    let eng = engine.clone();
-                    if let Some(folder) = pick_save_folder_dialog() {
-                        let _ = eng.set_save_dir(Some(folder.clone()));
-                        save_dir_item.set_text(format_save_dir_label(Some(&folder)));
-                        show_toast("LinkJet Save Folder", &folder.to_string_lossy());
-                    }
-                } else if ev.id == ids.subfolder {
-                    let next = subfolder_item.is_checked();
-                    let _ = engine.set_use_subfolder(next);
-                } else if ev.id == ids.ctx_menu {
-                    let checked = ctx_menu_item.is_checked();
-                    let res = if checked {
-                        register_context_menu(&exe_path)
-                    } else {
-                        unregister_context_menu()
-                    };
-                    if let Err(e) = res {
-                        show_toast("Context Menu Error", &e.to_string());
-                    }
-                } else if ev.id == ids.autostart {
-                    let checked = autostart_item.is_checked();
-                    let _ = set_autostart(&exe_path, checked);
-                } else if ev.id == ids.firewall {
-                    add_firewall_rules();
-                }
-            }
-        }
-
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    Ok(())
-}
-
-fn format_status_text(engine: &LinkJetEngine) -> String {
-    let cfg = engine.get_config();
-    let disc = engine.get_discovered_peers();
-    match cfg.trusted_peer {
-        Some(tp) => {
-            let online = disc.iter().any(|d| d.cert_fingerprint == tp.cert_fingerprint);
-            if online {
-                format!("Listening • Paired: {} (Online)", tp.device_name)
-            } else {
-                format!("Listening • Paired: {} (Offline)", tp.device_name)
-            }
-        }
-        None => {
-            if let Some(d) = disc.first() {
-                format!("Listening • Found: {} (Unpaired)", d.device_name)
-            } else {
-                "Listening • Waiting for Phone...".to_string()
-            }
-        }
-    }
-}
-
-fn format_save_dir_label(dir: Option<&std::path::Path>) -> String {
-    match dir {
-        Some(p) => format!("Save Folder: {}", p.to_string_lossy()),
-        None => "Select Save Folder... (Not Set)".to_string(),
-    }
+    Ok(TrayHandle {
+        _tray: tray,
+        open_id: open_item.id().clone(),
+        send_files_id: send_files_item.id().clone(),
+        send_folder_id: send_folder_item.id().clone(),
+        unpair_id: unpair_item.id().clone(),
+        subfolder_item,
+        ctx_menu_item,
+        autostart_item,
+        quit_id: quit_item.id().clone(),
+    })
 }
