@@ -77,7 +77,8 @@ fn global_pairing_lockout_persists_across_sessions() {
 
     assert!(!gate.verify_session(s1, &wrong).unwrap());
     assert!(!gate.verify_session(s1, &wrong).unwrap());
-    assert!(!gate.verify_session(s1, &wrong).unwrap());
+    let third = gate.verify_session(s1, &wrong).expect_err("3rd wrong PIN triggers lockout");
+    assert!(third.to_string().contains("locked"));
 
     // Starting a brand-new session/connection must still be blocked by global 30s lockout!
     let err = gate
