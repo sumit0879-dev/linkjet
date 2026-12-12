@@ -24,9 +24,10 @@ ureq = { version = "2.10", features = ["json"] }
 tray-icon = "0.19"
 rfd = { version = "0.15", default-features = false }
 winreg = "0.52"
-winrt-notification = "0.5"
 directories = "5"
 windows = { version = "0.58", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
