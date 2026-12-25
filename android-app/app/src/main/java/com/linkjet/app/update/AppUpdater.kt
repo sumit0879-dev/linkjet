@@ -143,12 +143,14 @@ object AppUpdater {
             conn.disconnect()
         }
 
-        // Verify APK ZIP magic header ("PK\x03\x04")
+        // Verify 4-byte APK ZIP magic header ("PK\x03\x04") and package archive identity.
         val header = ByteArray(4)
         FileInputStream(tmpFile).use { it.read(header) }
         if (tmpFile.length() < 512 * 1024 ||
             header[0] != 'P'.code.toByte() ||
-            header[1] != 'K'.code.toByte()
+            header[1] != 'K'.code.toByte() ||
+            header[2] != 0x03.toByte() ||
+            header[3] != 0x04.toByte()
         ) {
             tmpFile.delete()
             throw IllegalStateException("Downloaded APK appears corrupted.")
@@ -157,6 +159,12 @@ object AppUpdater {
         if (!tmpFile.renameTo(outFile)) {
             tmpFile.copyTo(outFile, overwrite = true)
             tmpFile.delete()
+        }
+
+        val archivePkg = context.packageManager.getPackageArchiveInfo(outFile.absolutePath, 0)?.packageName
+        if (archivePkg != null && archivePkg != context.packageName) {
+            outFile.delete()
+            throw IllegalStateException("Downloaded APK package ($archivePkg) does not match LinkJet.")
         }
 
         val apkUri = FileProvider.getUriForFile(

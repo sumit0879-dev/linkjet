@@ -28,6 +28,10 @@ pub fn register_ui_handles(hwnd: isize, ctx: egui::Context) {
     }
 }
 
+pub fn main_hwnd() -> isize {
+    MAIN_HWND.load(Ordering::Acquire)
+}
+
 pub fn set_window_hidden(hidden: bool) {
     WINDOW_HIDDEN.store(hidden, Ordering::Release);
 }
@@ -116,6 +120,8 @@ pub struct PinPromptUi {
 #[derive(Debug, Default)]
 pub struct SharedUiState {
     pub show_window_requested: bool,
+    pub exit_requested: bool,
+    pub clear_pin_input: bool,
     pub active_transfer: Option<ActiveTransferUi>,
     pub pin_prompt: Option<PinPromptUi>,
     pub status_banner: Option<(String, bool)>,
@@ -240,6 +246,14 @@ impl CoreEventSink for GuiEventSink {
                     peer_name,
                     error_hint,
                 } => {
+                    let is_new_session = st
+                        .pin_prompt
+                        .as_ref()
+                        .map(|p| p.session_id != session_id)
+                        .unwrap_or(true);
+                    if is_new_session || error_hint.is_some() {
+                        st.clear_pin_input = true;
+                    }
                     st.pin_prompt = Some(PinPromptUi {
                         session_id,
                         peer_name: peer_name.clone(),
@@ -256,17 +270,20 @@ impl CoreEventSink for GuiEventSink {
                 }
                 CoreEvent::PairingCompleted(p) => {
                     st.pin_prompt = None;
+                    st.clear_pin_input = true;
                     st.confirm_unpair = false;
                     st.status_banner = Some((format!("Paired with {}", p.device_name), false));
                     show_toast("LinkJet Paired", &format!("Trusted device: {}", p.device_name));
                 }
                 CoreEvent::PairingFailed(reason) => {
                     st.pin_prompt = None;
+                    st.clear_pin_input = true;
                     st.status_banner = Some((format!("Pairing failed: {reason}"), true));
                     show_toast("LinkJet Pairing Failed", &reason);
                 }
                 CoreEvent::Unpaired => {
                     st.pin_prompt = None;
+                    st.clear_pin_input = true;
                     st.active_transfer = None;
                     st.confirm_unpair = false;
                     st.status_banner = Some(("Device unpaired.".to_string(), false));
@@ -505,8 +522,9 @@ pub fn spawn_tray_event_worker(
                     if !dialog_busy.swap(true, Ordering::AcqRel) {
                         let btx = batch_tx.clone();
                         let flag = dialog_busy.clone();
+                        let hwnd = main_hwnd();
                         std::thread::spawn(move || {
-                            if let Some(files) = pick_files_fallback_dialog() {
+                            if let Some(files) = pick_files_fallback_dialog(hwnd) {
                                 for p in files {
                                     let _ = btx.send(p);
                                 }
@@ -518,8 +536,9 @@ pub fn spawn_tray_event_worker(
                     if !dialog_busy.swap(true, Ordering::AcqRel) {
                         let btx = batch_tx.clone();
                         let flag = dialog_busy.clone();
+                        let hwnd = main_hwnd();
                         std::thread::spawn(move || {
-                            if let Some(dir) = pick_folder_to_send_dialog() {
+                            if let Some(dir) = pick_folder_to_send_dialog(hwnd) {
                                 let _ = btx.send(dir);
                             }
                             flag.store(false, Ordering::Release);
@@ -578,7 +597,27 @@ pub fn spawn_tray_event_worker(
                     request_ui_repaint();
                 } else if id_str == ids.quit_id {
                     engine.stop();
-                    std::process::exit(0);
+                    if let Ok(mut st) = shared_state.lock() {
+                        st.exit_requested = true;
+                    }
+                    let raw_hwnd = main_hwnd();
+                    if raw_hwnd != 0 {
+                        unsafe {
+                            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+                            let _ = PostMessageW(
+                                HWND(raw_hwnd as *mut core::ffi::c_void),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    request_ui_repaint();
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(600));
+                        std::process::exit(0);
+                    });
                 }
             }
 

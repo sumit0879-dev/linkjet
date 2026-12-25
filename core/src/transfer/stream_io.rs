@@ -9,6 +9,7 @@ use socket2::SockRef;
 use std::fs::File;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
@@ -30,15 +31,18 @@ pub async fn connect_tls(
         let sock_ref = SockRef::from(&socket);
         configure_socket(&sock_ref, is_data, hooks)?;
     }
-    let tcp = socket.connect(addr).await.context("TCP connect")?;
+    let tcp = tokio::time::timeout(Duration::from_secs(12), socket.connect(addr))
+        .await
+        .map_err(|_| anyhow!("TCP connect timed out"))?
+        .context("TCP connect")?;
 
     let connector = TlsConnector::from(client_cfg);
     let sni = ServerName::try_from("linkjet.local")
         .expect("valid DNS name")
         .to_owned();
-    let tls = connector
-        .connect(sni, tcp)
+    let tls = tokio::time::timeout(Duration::from_secs(12), connector.connect(sni, tcp))
         .await
+        .map_err(|_| anyhow!("TLS handshake timed out"))?
         .context("TLS connect handshake")?;
 
     let certs = tls

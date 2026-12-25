@@ -43,6 +43,7 @@ pub fn register_context_menu(exe_path: &Path) -> Result<()> {
         let (key, _) = hkcu.create_subkey_with_flags(subkey, KEY_WRITE)?;
         key.set_value("", &"Send via LinkJet")?;
         key.set_value("Icon", &format!("{exe_str},0"))?;
+        key.set_value("MultiSelectModel", &"Player")?;
 
         let (cmd_key, _) = hkcu.create_subkey_with_flags(&format!(r"{subkey}\command"), KEY_WRITE)?;
         cmd_key.set_value("", &cmd)?;
@@ -76,7 +77,7 @@ pub fn set_autostart(exe_path: &Path, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn add_firewall_rules() {
+pub fn add_firewall_rules() -> Result<()> {
     fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
             .encode_wide()
@@ -86,16 +87,23 @@ pub fn add_firewall_rules() {
     let verb = wide("runas");
     let file = wide("cmd.exe");
     let params = wide(
-        r#"/C netsh advfirewall firewall delete rule name="LinkJet-TCP" >nul 2>&1 & netsh advfirewall firewall delete rule name="LinkJet-UDP" >nul 2>&1 & netsh advfirewall firewall add rule name="LinkJet-TCP" dir=in action=allow profile=private protocol=TCP localport=48556 & netsh advfirewall firewall add rule name="LinkJet-UDP" dir=in action=allow profile=private protocol=UDP localport=48555"#,
+        r#"/C netsh advfirewall firewall delete rule name="LinkJet-TCP" >nul 2>&1 & netsh advfirewall firewall delete rule name="LinkJet-UDP" >nul 2>&1 & netsh advfirewall firewall add rule name="LinkJet-TCP" dir=in action=allow profile=private,public protocol=TCP localport=48556 & netsh advfirewall firewall add rule name="LinkJet-UDP" dir=in action=allow profile=private,public protocol=UDP localport=48555"#,
     );
-    unsafe {
-        let _ = ShellExecuteW(
+    let hinst = unsafe {
+        ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(file.as_ptr()),
             PCWSTR(params.as_ptr()),
             PCWSTR::null(),
             SW_HIDE,
-        );
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(anyhow::anyhow!(
+            "Administrator permission was declined or unavailable (code {})",
+            hinst.0 as isize
+        ));
     }
+    Ok(())
 }

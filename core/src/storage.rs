@@ -81,7 +81,35 @@ pub fn resolve_unique_path(dest: &Path) -> PathBuf {
             return candidate;
         }
     }
-    dest.to_path_buf()
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let fallback_name = match ext {
+        Some(e) if !e.is_empty() => format!("{stem}_{}.{e}", &suffix[..8]),
+        _ => format!("{stem}_{}", &suffix[..8]),
+    };
+    parent.join(fallback_name)
+}
+
+/// Normalizes a path segment for cross-platform safety without aborting transfers
+/// when source OS allows characters forbidden on Windows (e.g. `:`, `?`, trailing `.`).
+pub fn normalize_transfer_segment(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "file.bin".to_string();
+    }
+    if is_windows_reserved(&cleaned) {
+        return format!("_{cleaned}");
+    }
+    cleaned
 }
 
 pub fn compute_quick_hash(path: &Path, size: u64) -> Result<[u8; 32]> {
@@ -150,7 +178,10 @@ impl StorageCommitter for NativeStorageCommitter {
         }
         let final_target = resolve_unique_path(&raw_target);
         if fs::rename(staged_part, &final_target).is_err() {
-            fs::copy(staged_part, &final_target)?;
+            if let Err(e) = fs::copy(staged_part, &final_target) {
+                let _ = fs::remove_file(&final_target);
+                return Err(e.into());
+            }
             fs::remove_file(staged_part)?;
         }
         Ok(final_target.to_string_lossy().to_string())

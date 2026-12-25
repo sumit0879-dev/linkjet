@@ -295,6 +295,10 @@ impl LinkJetEngineHandle {
         self.engine.trigger_discovery();
     }
 
+    pub fn on_network_changed(&self) {
+        self.engine.on_network_changed();
+    }
+
     pub fn set_save_dir(&self, path: Option<String>) -> std::result::Result<(), EngineFfiError> {
         self.engine.set_save_dir(path.map(PathBuf::from))?;
         Ok(())

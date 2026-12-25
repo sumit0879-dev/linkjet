@@ -27,6 +27,7 @@ fn main() -> anyhow::Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use windows::core::PCWSTR;
@@ -36,8 +37,9 @@ fn main() -> anyhow::Result<()> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-        TranslateMessage, MSG, WM_HOTKEY, WNDCLASSW, WS_OVERLAPPED,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MessageBoxW,
+        RegisterClassW, TranslateMessage, MB_ICONERROR, MB_OK, MSG, WM_HOTKEY, WNDCLASSW,
+        WS_OVERLAPPED,
     };
 
     let proj = ProjectDirs::from("com", "linkjet", "LinkJet")
@@ -62,10 +64,6 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    if !send_paths.is_empty() && ipc::pipe::try_send_to_running_instance(&send_paths).is_ok() {
-        return Ok(());
-    }
-
     let mutex_name: Vec<u16> = OsStr::new("Local\\LinkJetSingleInstanceMutex")
         .encode_wide()
         .chain(std::iter::once(0))
@@ -84,8 +82,13 @@ fn main() -> anyhow::Result<()> {
     };
 
     let exe_path = std::env::current_exe()?;
-    if !context_menu::is_context_menu_registered() {
-        let _ = context_menu::register_context_menu(&exe_path);
+    let mut initial_prefs = prefs::load_ui_prefs(&data_dir);
+    if !initial_prefs.context_menu_initialized {
+        if !context_menu::is_context_menu_registered() {
+            let _ = context_menu::register_context_menu(&exe_path);
+        }
+        initial_prefs.context_menu_initialized = true;
+        prefs::save_ui_prefs(&data_dir, &initial_prefs);
     }
 
     let host_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
@@ -101,7 +104,27 @@ fn main() -> anyhow::Result<()> {
         None,
         sink,
     )?;
-    engine.start()?;
+    if let Err(e) = engine.start() {
+        let msg: Vec<u16> = OsStr::new(&format!(
+            "LinkJet could not start network services on ports 48555/48556:\n\n{e}\n\nCheck if another app is using those ports."
+        ))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+        let title: Vec<u16> = OsStr::new("LinkJet Startup Error")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        return Err(e);
+    }
 
     let engine_for_batch = engine.clone();
     let state_for_batch = shared_state.clone();
@@ -139,6 +162,7 @@ fn main() -> anyhow::Result<()> {
     // Background thread for global Ctrl+Alt+L hotkey
     {
         let btx = batch_tx.clone();
+        let state_hk = shared_state.clone();
         std::thread::spawn(move || unsafe {
             let hinstance = GetModuleHandleW(None).unwrap_or_default();
             let cls: Vec<u16> = OsStr::new("LinkJetHotkeyWnd")
@@ -166,7 +190,17 @@ fn main() -> anyhow::Result<()> {
                 hinstance,
                 None,
             ) {
-                let _ = hotkey::register_global_hotkey(hwnd);
+                if !hotkey::register_global_hotkey(hwnd) {
+                    if let Ok(mut st) = state_hk.lock() {
+                        if st.status_banner.is_none() {
+                            st.status_banner = Some((
+                                "Shortcut Ctrl+Alt+L is in use by another app.".to_string(),
+                                false,
+                            ));
+                        }
+                    }
+                }
+                let picker_busy = Arc::new(AtomicBool::new(false));
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == hotkey::HOTKEY_SEND_ID {
@@ -175,14 +209,17 @@ fn main() -> anyhow::Result<()> {
                             for p in selected {
                                 let _ = btx.send(p);
                             }
-                        } else {
+                        } else if !picker_busy.swap(true, Ordering::AcqRel) {
                             let btx2 = btx.clone();
+                            let flag = picker_busy.clone();
+                            let parent_hwnd = tray::main_hwnd();
                             std::thread::spawn(move || {
-                                if let Some(files) = pairing_ui::pick_files_fallback_dialog() {
+                                if let Some(files) = pairing_ui::pick_files_fallback_dialog(parent_hwnd) {
                                     for p in files {
                                         let _ = btx2.send(p);
                                     }
                                 }
+                                flag.store(false, Ordering::Release);
                             });
                         }
                     }

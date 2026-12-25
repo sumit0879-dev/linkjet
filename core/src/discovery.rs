@@ -45,14 +45,18 @@ pub struct DiscoveryService {
     local_addr: SocketAddr,
     peers: Arc<RwLock<HashMap<Uuid, DiscoveredPeer>>>,
     events_tx: broadcast::Sender<DiscoveryEvent>,
+    live_name: Arc<RwLock<String>>,
     probe_notify: Arc<Notify>,
+    rebind_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
-impl DiscoveryService {
-    pub async fn start(cfg: DiscoveryConfig, hooks: Arc<dyn NetworkHooks>) -> Result<Self> {
+fn create_bound_udp(bind_addr: SocketAddr, hooks: &dyn NetworkHooks) -> Result<UdpSocket> {
+    let mut last_err = None;
+    for attempt in 0..5 {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        #[cfg(not(windows))]
         sock.set_reuse_address(true)?;
         sock.set_broadcast(true)?;
         sock.set_nonblocking(true)?;
@@ -61,29 +65,49 @@ impl DiscoveryService {
             use std::os::unix::io::AsRawFd;
             let _ = hooks.bind_socket_fd(sock.as_raw_fd());
         }
-        sock.bind(&cfg.bind_addr.into())?;
+        #[cfg(not(unix))]
+        let _ = hooks;
+        match sock.bind(&bind_addr.into()) {
+            Ok(()) => {
+                let std_sock: std::net::UdpSocket = sock.into();
+                return Ok(UdpSocket::from_std(std_sock)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AddrInUse)).into())
+}
 
-        let std_sock: std::net::UdpSocket = sock.into();
-        let udp = Arc::new(UdpSocket::from_std(std_sock)?);
-        let local_addr = udp.local_addr()?;
+impl DiscoveryService {
+    pub async fn start(cfg: DiscoveryConfig, hooks: Arc<dyn NetworkHooks>) -> Result<Self> {
+        let initial_udp = Arc::new(create_bound_udp(cfg.bind_addr, hooks.as_ref())?);
+        let local_addr = initial_udp.local_addr()?;
 
         let peers: Arc<RwLock<HashMap<Uuid, DiscoveredPeer>>> =
             Arc::new(RwLock::new(HashMap::new()));
-        let (events_tx, _) = broadcast::channel(64);
+        let (events_tx, _) = broadcast::channel(128);
+        let live_name = Arc::new(RwLock::new(cfg.device_name.clone()));
         let probe_notify = Arc::new(Notify::new());
+        let rebind_notify = Arc::new(Notify::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (sock_tx, mut sock_rx) = watch::channel(initial_udp);
         let mut tasks = Vec::with_capacity(2);
 
         // Receiver task
         {
-            let udp = udp.clone();
             let cfg = cfg.clone();
             let peers = peers.clone();
             let events_tx = events_tx.clone();
+            let live_name = live_name.clone();
             let mut shutdown = shutdown_rx.clone();
 
             tasks.push(tokio::spawn(async move {
                 let mut buf = vec![0u8; MAX_DISCOVERY_PACKET];
+                let mut udp = sock_rx.borrow().clone();
                 loop {
                     if *shutdown.borrow() {
                         break;
@@ -92,8 +116,19 @@ impl DiscoveryService {
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() { break; }
                         },
+                        changed = sock_rx.changed() => {
+                            if changed.is_ok() {
+                                udp = sock_rx.borrow().clone();
+                            }
+                        },
                         res = udp.recv_from(&mut buf) => {
-                            let Ok((len, src)) = res else { continue; };
+                            let (len, src) = match res {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                            };
                             let Ok(beacon) = decode_beacon(&buf[..len]) else { continue; };
                             if beacon.device_id == cfg.device_id {
                                 continue;
@@ -127,10 +162,14 @@ impl DiscoveryService {
                             }
 
                             if beacon.reply_requested {
+                                let cur_name = live_name
+                                    .read()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_else(|_| cfg.device_name.clone());
                                 let reply = DiscoveryBeacon {
                                     proto_ver: PROTOCOL_VERSION,
                                     device_id: cfg.device_id,
-                                    device_name: cfg.device_name.clone(),
+                                    device_name: cur_name,
                                     platform: cfg.platform,
                                     tcp_port: cfg.tcp_port,
                                     cert_fingerprint: cfg.cert_fingerprint,
@@ -148,16 +187,19 @@ impl DiscoveryService {
 
         // Prober + expiry task
         {
-            let udp = udp.clone();
             let cfg = cfg.clone();
             let hooks = hooks.clone();
             let peers = peers.clone();
             let events_tx = events_tx.clone();
+            let live_name = live_name.clone();
             let probe_notify = probe_notify.clone();
+            let rebind_notify = rebind_notify.clone();
             let mut shutdown = shutdown_rx;
 
             tasks.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(cfg.probe_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut udp = sock_tx.borrow().clone();
                 loop {
                     if *shutdown.borrow() {
                         break;
@@ -165,6 +207,17 @@ impl DiscoveryService {
                     tokio::select! {
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() { break; }
+                        },
+                        _ = rebind_notify.notified() => {
+                            // Recreate socket so stale Android Network fwmark is cleared when switching Wi-Fi <-> Hotspot AP.
+                            drop(udp);
+                            if let Ok(fresh) = create_bound_udp(cfg.bind_addr, hooks.as_ref()) {
+                                let arc_fresh = Arc::new(fresh);
+                                let _ = sock_tx.send(arc_fresh.clone());
+                                udp = arc_fresh;
+                            } else {
+                                udp = sock_tx.borrow().clone();
+                            }
                         },
                         _ = probe_notify.notified() => {
                             #[cfg(unix)]
@@ -176,10 +229,14 @@ impl DiscoveryService {
                         _ = ticker.tick() => {},
                     }
 
+                    let cur_name = live_name
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| cfg.device_name.clone());
                     let beacon = DiscoveryBeacon {
                         proto_ver: PROTOCOL_VERSION,
                         device_id: cfg.device_id,
-                        device_name: cfg.device_name.clone(),
+                        device_name: cur_name,
                         platform: cfg.platform,
                         tcp_port: cfg.tcp_port,
                         cert_fingerprint: cfg.cert_fingerprint,
@@ -224,7 +281,9 @@ impl DiscoveryService {
             local_addr,
             peers,
             events_tx,
+            live_name,
             probe_notify,
+            rebind_notify,
             shutdown_tx,
             tasks,
         })
@@ -235,6 +294,17 @@ impl DiscoveryService {
     }
 
     pub fn trigger_probe(&self) {
+        self.probe_notify.notify_one();
+    }
+
+    pub fn on_network_changed(&self) {
+        self.rebind_notify.notify_one();
+    }
+
+    pub fn set_device_name(&self, name: String) {
+        if let Ok(mut g) = self.live_name.write() {
+            *g = name;
+        }
         self.probe_notify.notify_one();
     }
 

@@ -1,8 +1,9 @@
 use anyhow::Result;
 use linkjet_protocol::constants::{DSCP_CS1_TOS, SOCKET_BUFFER_SIZE};
-use socket2::Socket;
+use socket2::{Socket, TcpKeepalive};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 pub trait NetworkHooks: Send + Sync {
     fn bind_socket_fd(&self, _fd: i32) -> Result<()> {
@@ -23,6 +24,10 @@ pub fn configure_socket(sock: &Socket, is_data: bool, hooks: &dyn NetworkHooks) 
     let _ = sock.set_nodelay(true);
     let _ = sock.set_send_buffer_size(SOCKET_BUFFER_SIZE);
     let _ = sock.set_recv_buffer_size(SOCKET_BUFFER_SIZE);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(3));
+    let _ = sock.set_tcp_keepalive(&keepalive);
     if is_data {
         let _ = sock.set_tos(DSCP_CS1_TOS);
     }

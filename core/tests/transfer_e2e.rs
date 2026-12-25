@@ -450,3 +450,86 @@ fn engine_unpair_emits_event_and_clear_history_persists() {
     engine.clear_transfer_history().unwrap();
     assert!(engine.get_config().recent_transfers.is_empty());
 }
+
+#[tokio::test]
+async fn multi_file_batch_with_duplicate_basenames_transfers_cleanly() {
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+
+    let id_a = DeviceIdentity::load_or_create(dir_a.path()).unwrap();
+    let id_b = DeviceIdentity::load_or_create(dir_b.path()).unwrap();
+
+    let cfg_store_b = ConfigStore::new(dir_b.path().to_path_buf());
+    let mut cfg_b = cfg_store_b.load_or_init("Phone", Platform::Android).unwrap();
+    let save_b = dir_b.path().join("Downloads");
+    fs::create_dir_all(&save_b).unwrap();
+    cfg_b.save_dir = Some(save_b.clone());
+    cfg_b.trusted_peer = Some(TrustedPeer {
+        device_id: Uuid::new_v4(),
+        device_name: "Laptop".to_string(),
+        platform: Platform::Windows,
+        cert_fingerprint: id_a.fingerprint,
+    });
+    cfg_store_b.save(&cfg_b).unwrap();
+
+    let tls_a = build_tls_configs(&id_a).unwrap();
+    let tls_b = build_tls_configs(&id_b).unwrap();
+    let hooks = Arc::new(DefaultNetworkHooks);
+
+    let committer_b: Arc<dyn linkjet_core::storage::StorageCommitter> =
+        Arc::new(NativeStorageCommitter::new(
+            save_b.clone(),
+            dir_b.path().join("staging"),
+        ));
+    let cb = Arc::new(TestCallbacks {
+        committed: Mutex::new(Vec::new()),
+        done: Notify::new(),
+    });
+
+    let server_b = TransferServer::start(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        id_b.clone(),
+        tls_b.server,
+        Arc::new(Mutex::new(cfg_b)),
+        cfg_store_b,
+        committer_b,
+        hooks.clone(),
+        cb.clone(),
+    )
+    .await
+    .unwrap();
+
+    let mut input_paths = Vec::new();
+    for i in 0..6usize {
+        let sub = dir_a.path().join(format!("dir_{i}"));
+        fs::create_dir_all(&sub).unwrap();
+        let f = sub.join("note.bin");
+        let len = if i == 0 { 2_500_000 } else { 4096 * (i + 1) };
+        let payload: Vec<u8> = (0..len).map(|b| ((b + i * 17) % 251) as u8).collect();
+        fs::write(&f, payload).unwrap();
+        input_paths.push(f);
+    }
+
+    let sources = linkjet_core::transfer::sender::collect_send_sources(&input_paths).unwrap();
+    assert_eq!(sources.len(), 6);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        send_transfer(
+            server_b.local_addr(),
+            id_b.fingerprint,
+            tls_a.client,
+            hooks,
+            sources,
+            None,
+        ),
+    )
+    .await
+    .expect("multi-file transfer timed out")
+    .unwrap();
+
+    assert_eq!(cb.committed.lock().unwrap().len(), 6);
+    assert!(save_b.join("note.bin").exists());
+    assert!(save_b.join("note (5).bin").exists());
+    server_b.shutdown_and_wait().await;
+}

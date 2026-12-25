@@ -10,7 +10,8 @@ use crate::net_utils::NetworkHooks;
 use crate::storage::{NativeStorageCommitter, StorageCommitter};
 use crate::transfer::receiver::{ReceiverCallbacks, TransferServer};
 use crate::transfer::sender::{
-    collect_send_sources, send_transfer_with_id_and_cancel, ProgressReporter, SendSource,
+    collect_send_sources, deduplicate_send_sources, send_transfer_with_id_and_cancel,
+    ProgressReporter, SendSource,
 };
 use crate::transfer::stream_io::{connect_tls, read_control_msg, write_control_msg};
 use anyhow::{anyhow, Result};
@@ -21,14 +22,15 @@ use linkjet_protocol::discovery::Platform;
 use linkjet_protocol::transfer::ControlMsg;
 use rand::RngCore;
 use rustls::ClientConfig;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -89,7 +91,12 @@ struct PendingOutgoingPair {
     pin_tx: tokio::sync::oneshot::Sender<String>,
 }
 
-enum OutgoingJob {
+struct OutgoingJob {
+    kind: OutgoingJobKind,
+    enqueued_epoch: u64,
+}
+
+enum OutgoingJobKind {
     Paths(Vec<PathBuf>),
     #[cfg(unix)]
     Sources(Vec<SendSource>),
@@ -108,8 +115,11 @@ pub struct LinkJetEngine {
     discovery: Mutex<Option<DiscoveryService>>,
     server: Mutex<Option<TransferServer>>,
     pending_pairs: Arc<Mutex<HashMap<Uuid, PendingOutgoingPair>>>,
+    cancelled_pairs: Arc<Mutex<HashSet<Uuid>>>,
     send_tx: mpsc::UnboundedSender<OutgoingJob>,
     active_outgoing_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    cancel_epoch: Arc<AtomicU64>,
+    peer_seen_notify: Arc<Notify>,
 }
 
 impl LinkJetEngine {
@@ -155,8 +165,11 @@ impl LinkJetEngine {
             discovery: Mutex::new(None),
             server: Mutex::new(None),
             pending_pairs: Arc::new(Mutex::new(HashMap::new())),
+            cancelled_pairs: Arc::new(Mutex::new(HashSet::new())),
             send_tx,
             active_outgoing_cancel: Arc::new(Mutex::new(None)),
+            cancel_epoch: Arc::new(AtomicU64::new(0)),
+            peer_seen_notify: Arc::new(Notify::new()),
         });
 
         // FIFO sequential send worker
@@ -164,7 +177,10 @@ impl LinkJetEngine {
         engine.rt.spawn(async move {
             while let Some(job) = send_rx.recv().await {
                 let Some(eng) = engine_weak.upgrade() else { break; };
-                if let Err(e) = eng.execute_send_job(job).await {
+                if job.enqueued_epoch < eng.cancel_epoch.load(Ordering::Acquire) {
+                    continue;
+                }
+                if let Err(e) = eng.execute_send_job(job.kind).await {
                     eng.sink.on_event(CoreEvent::TransferError(e.to_string()));
                 }
             }
@@ -174,11 +190,13 @@ impl LinkJetEngine {
     }
 
     pub fn start(self: &Arc<Self>) -> Result<()> {
-        if self.server.lock().unwrap().is_some() {
+        if self.server.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            && self.discovery.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        {
             return Ok(());
         }
 
-        let cfg_snapshot = self.app_cfg.lock().unwrap().clone();
+        let cfg_snapshot = self.app_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let cb = Arc::new(EngineReceiverBridge {
             sink: self.sink.clone(),
         });
@@ -194,7 +212,6 @@ impl LinkJetEngine {
             cb,
         ))?;
         let tcp_port = server.local_addr().port();
-        *self.server.lock().unwrap() = Some(server);
 
         let disc_cfg = DiscoveryConfig {
             device_id: cfg_snapshot.device_id,
@@ -206,28 +223,45 @@ impl LinkJetEngine {
             extra_targets: vec![],
             probe_interval: Duration::from_millis(700),
         };
-        let disc = self
+        let disc = match self
             .rt
-            .block_on(DiscoveryService::start(disc_cfg, self.hooks.clone()))?;
+            .block_on(DiscoveryService::start(disc_cfg, self.hooks.clone()))
+        {
+            Ok(d) => d,
+            Err(e) => {
+                self.rt.block_on(server.shutdown_and_wait());
+                return Err(e);
+            }
+        };
 
         let mut rx = disc.subscribe();
         let sink = self.sink.clone();
+        let peer_notify = self.peer_seen_notify.clone();
         self.rt.spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                match ev {
-                    DiscoveryEvent::PeerSeen(p) => sink.on_event(CoreEvent::PeerDiscovered(p)),
-                    DiscoveryEvent::PeerLost(id) => sink.on_event(CoreEvent::PeerLost(id)),
+            loop {
+                match rx.recv().await {
+                    Ok(DiscoveryEvent::PeerSeen(p)) => {
+                        peer_notify.notify_waiters();
+                        sink.on_event(CoreEvent::PeerDiscovered(p));
+                    }
+                    Ok(DiscoveryEvent::PeerLost(id)) => {
+                        sink.on_event(CoreEvent::PeerLost(id));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
-        *self.discovery.lock().unwrap() = Some(disc);
+        *self.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+        *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(disc);
 
         Ok(())
     }
 
     pub fn stop(&self) {
-        let disc = self.discovery.lock().unwrap().take();
-        let srv = self.server.lock().unwrap().take();
+        let _ = self.cancel_active_transfer();
+        let disc = self.discovery.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let srv = self.server.lock().unwrap_or_else(|e| e.into_inner()).take();
         if tokio::runtime::Handle::try_current().is_ok() {
             if let Some(d) = disc {
                 d.shutdown();
@@ -248,8 +282,14 @@ impl LinkJetEngine {
     }
 
     pub fn trigger_discovery(&self) {
-        if let Some(ref d) = *self.discovery.lock().unwrap() {
+        if let Some(ref d) = *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) {
             d.trigger_probe();
+        }
+    }
+
+    pub fn on_network_changed(&self) {
+        if let Some(ref d) = *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) {
+            d.on_network_changed();
         }
     }
 
@@ -301,12 +341,15 @@ impl LinkJetEngine {
     }
 
     pub fn cancel_pairing(&self, session_id: Uuid) {
-        let removed = self.pending_pairs.lock().unwrap().remove(&session_id);
+        if let Ok(mut c) = self.cancelled_pairs.lock() {
+            c.insert(session_id);
+        }
+        let removed = self.pending_pairs.lock().unwrap_or_else(|e| e.into_inner()).remove(&session_id);
         drop(removed);
     }
 
     pub fn clear_transfer_history(&self) -> Result<()> {
-        let mut cfg = self.app_cfg.lock().unwrap();
+        let mut cfg = self.app_cfg.lock().unwrap_or_else(|e| e.into_inner());
         cfg.recent_transfers.clear();
         self.cfg_store.save(&cfg)
     }
@@ -316,9 +359,16 @@ impl LinkJetEngine {
         if trimmed.is_empty() {
             return Err(anyhow!("Device name cannot be empty"));
         }
-        let mut cfg = self.app_cfg.lock().unwrap();
-        cfg.device_name = trimmed.to_string();
-        self.cfg_store.save(&cfg)
+        let clamped: String = trimmed.chars().take(64).collect();
+        {
+            let mut cfg = self.app_cfg.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.device_name = clamped.clone();
+            self.cfg_store.save(&cfg)?;
+        }
+        if let Some(ref d) = *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) {
+            d.set_device_name(clamped);
+        }
+        Ok(())
     }
 
     pub fn get_paired_peer(&self) -> Option<TrustedPeer> {
@@ -344,8 +394,10 @@ impl LinkJetEngine {
         let app_cfg = self.app_cfg.clone();
         let cfg_store = self.cfg_store.clone();
         let pending_pairs = self.pending_pairs.clone();
+        let cancelled_pairs = self.cancelled_pairs.clone();
 
         self.rt.spawn(async move {
+            let mut was_user_cancelled = false;
             let res: Result<()> = async {
                 let addr = SocketAddr::new(peer.ip, peer.tcp_port);
                 let (mut tls, fp) = tokio::time::timeout(
@@ -383,6 +435,7 @@ impl LinkJetEngine {
 
                 struct PendingGuard {
                     map: Arc<Mutex<HashMap<Uuid, PendingOutgoingPair>>>,
+                    cancelled: Arc<Mutex<HashSet<Uuid>>>,
                     session_id: Uuid,
                 }
                 impl Drop for PendingGuard {
@@ -390,10 +443,14 @@ impl LinkJetEngine {
                         if let Ok(mut g) = self.map.lock() {
                             g.remove(&self.session_id);
                         }
+                        if let Ok(mut c) = self.cancelled.lock() {
+                            c.remove(&self.session_id);
+                        }
                     }
                 }
                 let _guard = PendingGuard {
                     map: pending_pairs.clone(),
+                    cancelled: cancelled_pairs.clone(),
                     session_id: challenge.session_id,
                 };
 
@@ -416,10 +473,22 @@ impl LinkJetEngine {
                         error_hint: error_hint.take(),
                     });
 
-                    let pin = tokio::time::timeout(Duration::from_secs(120), pin_rx)
+                    let pin_wait = tokio::time::timeout(Duration::from_secs(120), pin_rx)
                         .await
-                        .map_err(|_| anyhow!("pairing PIN entry timed out"))?
-                        .map_err(|_| anyhow!("Pairing cancelled"))?;
+                        .map_err(|_| anyhow!("pairing PIN entry timed out"))?;
+                    let pin = match pin_wait {
+                        Ok(p) => p,
+                        Err(_) => {
+                            if cancelled_pairs
+                                .lock()
+                                .ok()
+                                .is_some_and(|mut c| c.remove(&challenge.session_id))
+                            {
+                                was_user_cancelled = true;
+                            }
+                            return Err(anyhow!("Pairing cancelled"));
+                        }
+                    };
 
                     let proof = compute_pin_proof(
                         &pin,
@@ -484,7 +553,9 @@ impl LinkJetEngine {
             .await;
 
             if let Err(e) = res {
-                sink.on_event(CoreEvent::PairingFailed(e.to_string()));
+                if !was_user_cancelled {
+                    sink.on_event(CoreEvent::PairingFailed(e.to_string()));
+                }
             }
         });
         Ok(())
@@ -504,71 +575,136 @@ impl LinkJetEngine {
     }
 
     pub fn send_paths(&self, paths: Vec<PathBuf>) -> Result<()> {
+        let epoch = self.cancel_epoch.load(Ordering::Acquire);
         self.send_tx
-            .send(OutgoingJob::Paths(paths))
+            .send(OutgoingJob {
+                kind: OutgoingJobKind::Paths(paths),
+                enqueued_epoch: epoch,
+            })
             .map_err(|_| anyhow!("send queue closed"))
     }
 
     #[cfg(unix)]
     pub fn send_sources(&self, sources: Vec<SendSource>) -> Result<()> {
+        let epoch = self.cancel_epoch.load(Ordering::Acquire);
         self.send_tx
-            .send(OutgoingJob::Sources(sources))
+            .send(OutgoingJob {
+                kind: OutgoingJobKind::Sources(sources),
+                enqueued_epoch: epoch,
+            })
             .map_err(|_| anyhow!("send queue closed"))
     }
 
     pub fn cancel_active_transfer(&self) -> bool {
+        self.cancel_epoch.fetch_add(1, Ordering::AcqRel);
         let mut any = false;
-        if let Some(ref tx) = *self.active_outgoing_cancel.lock().unwrap() {
+        if let Some(ref tx) = *self.active_outgoing_cancel.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = tx.send(true);
             any = true;
         }
         let active_map = self
             .server
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .map(|s| s.active_transfers_handle());
         if let Some(at) = active_map {
-            let map = at.lock().unwrap();
+            let map = at.lock().unwrap_or_else(|e| e.into_inner());
             let cancelled_in = TransferServer::cancel_in_map(&map);
             any = any || cancelled_in;
         }
         any
     }
 
-    async fn execute_send_job(&self, job: OutgoingJob) -> Result<()> {
-        self.trigger_discovery();
+    async fn find_trusted_peer_online(
+        &self,
+        trusted: &TrustedPeer,
+        mut cancel_rx: watch::Receiver<bool>,
+        max_wait: Duration,
+    ) -> Result<DiscoveredPeer> {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let mut last_probe = tokio::time::Instant::now() - Duration::from_secs(1);
+        loop {
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("Transfer cancelled by user"));
+            }
+            if let Some(found) = self.get_discovered_peers().into_iter().find(|p| {
+                p.cert_fingerprint == trusted.cert_fingerprint || p.device_id == trusted.device_id
+            }) {
+                return Ok(found);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if now.duration_since(last_probe) >= Duration::from_millis(750) {
+                self.trigger_discovery();
+                last_probe = now;
+            }
+            let notified = self.peer_seen_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let sleep_until = deadline.min(now + Duration::from_millis(250));
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(anyhow!("Transfer cancelled by user"));
+                    }
+                }
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(sleep_until) => {}
+            }
+        }
+        Err(anyhow!(
+            "Paired device '{}' not reachable on LAN. Check that Hotspot or Wi-Fi is connected on both devices.",
+            trusted.device_name
+        ))
+    }
+
+    async fn execute_send_job(&self, job: OutgoingJobKind) -> Result<()> {
         let trusted = self
             .app_cfg
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .trusted_peer
             .clone()
             .ok_or_else(|| anyhow!("No paired device configured. Pair first."))?;
 
-        // Wait briefly (< 1s) if peer isn't in cache yet right after hotspot connect
-        let mut peer = None;
-        for attempt in 0..35 {
-            if attempt > 0 && attempt % 10 == 0 {
-                self.trigger_discovery();
-            }
-            if let Some(found) = self
-                .get_discovered_peers()
-                .into_iter()
-                .find(|p| p.cert_fingerprint == trusted.cert_fingerprint || p.device_id == trusted.device_id)
-            {
-                peer = Some(found);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        struct ActiveOutgoingGuard {
+            slot: Arc<Mutex<Option<watch::Sender<bool>>>>,
         }
-        let peer = peer.ok_or_else(|| anyhow!("Paired device '{}' not reachable on LAN", trusted.device_name))?;
+        impl Drop for ActiveOutgoingGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.slot.lock() {
+                    *g = None;
+                }
+            }
+        }
+        *self.active_outgoing_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel_tx);
+        let _active_guard = ActiveOutgoingGuard {
+            slot: self.active_outgoing_cancel.clone(),
+        };
+
+        self.trigger_discovery();
+        let peer = match self
+            .find_trusted_peer_online(&trusted, cancel_rx.clone(), Duration::from_secs(5))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if e.to_string().starts_with("Transfer cancelled") {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+        };
         let peer_addr = SocketAddr::new(peer.ip, peer.tcp_port);
 
         let sources = match job {
-            OutgoingJob::Paths(paths) => collect_send_sources(&paths)?,
+            OutgoingJobKind::Paths(paths) => tokio::task::spawn_blocking(move || collect_send_sources(&paths)).await??,
             #[cfg(unix)]
-            OutgoingJob::Sources(s) => s,
+            OutgoingJobKind::Sources(s) => deduplicate_send_sources(s),
         };
         if sources.is_empty() {
             return Err(anyhow!("Selected folder contains no files"));
@@ -610,8 +746,6 @@ impl LinkJetEngine {
             total_bytes,
             outgoing: true,
         });
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        *self.active_outgoing_cancel.lock().unwrap() = Some(cancel_tx);
         let send_res = send_transfer_with_id_and_cancel(
             transfer_id,
             peer_addr,
@@ -623,12 +757,12 @@ impl LinkJetEngine {
             Some(cancel_rx),
         )
         .await;
-        *self.active_outgoing_cancel.lock().unwrap() = None;
 
         let tid = match send_res {
             Ok(id) => id,
             Err(e) => {
-                if e.to_string().starts_with("Transfer cancelled") {
+                let msg = e.to_string();
+                if msg == "Transfer cancelled" || msg == "Transfer cancelled by user" || msg == "Transfer cancelled by peer" {
                     self.sink.on_event(CoreEvent::TransferCancelled {
                         transfer_id: tid_hex,
                         outgoing: true,
