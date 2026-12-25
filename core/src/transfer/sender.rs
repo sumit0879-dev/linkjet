@@ -69,10 +69,10 @@ impl PreparedSource {
     }
 
     fn release_if_chunks_done(&self) {
-        if self.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let SourceBacking::FilePath(_) = self.backing {
-                *self.cached_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
+        if self.remaining_chunks.fetch_sub(1, Ordering::AcqRel) == 1
+            && matches!(self.backing, SourceBacking::FilePath(_))
+        {
+            *self.cached_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }
@@ -258,11 +258,8 @@ pub async fn send_transfer_with_id_and_cancel(
         });
     }
 
-    let mut prepared = Vec::with_capacity(sources.len());
-    let mut total_bytes = 0u64;
-
     let prep_cancel = local_cancel_rx.clone();
-    let prep_res = tokio::task::spawn_blocking(move || -> Result<(Vec<PreparedSource>, u64)> {
+    let (prepared, total_bytes) = tokio::task::spawn_blocking(move || -> Result<(Vec<PreparedSource>, u64)> {
         let mut out = Vec::with_capacity(sources.len());
         let mut bytes_acc = 0u64;
         for (idx, src) in sources.into_iter().enumerate() {
@@ -328,8 +325,6 @@ pub async fn send_transfer_with_id_and_cancel(
         Ok((out, bytes_acc))
     })
     .await??;
-    prepared = prep_res.0;
-    total_bytes = prep_res.1;
 
     let (mut ctrl_tls, _) = tokio::select! {
         _ = local_cancel_rx.changed() => return Err(anyhow!("Transfer cancelled by user")),
@@ -608,9 +603,10 @@ pub async fn send_transfer_with_id_and_cancel(
                     payload_len: job.payload_len,
                     chunk_blake3: chunk_hash,
                 };
+                let hdr_bytes = encode_chunk_header(&hdr);
                 tokio::select! {
                     _ = cancel_rx.changed() => return Err(anyhow!("Transfer cancelled")),
-                    res = tokio::time::timeout(Duration::from_secs(30), tls.write_all(&encode_chunk_header(&hdr))) => {
+                    res = tokio::time::timeout(Duration::from_secs(30), tls.write_all(&hdr_bytes)) => {
                         res.map_err(|_| anyhow!("chunk header write timed out"))??;
                     }
                 }
@@ -652,9 +648,10 @@ pub async fn send_transfer_with_id_and_cancel(
                 }
             }
 
+            let eof_bytes = encode_chunk_header(&ChunkHeader::eof());
             tokio::select! {
                 _ = cancel_rx.changed() => return Err(anyhow!("Transfer cancelled")),
-                res = tokio::time::timeout(Duration::from_secs(15), tls.write_all(&encode_chunk_header(&ChunkHeader::eof()))) => {
+                res = tokio::time::timeout(Duration::from_secs(15), tls.write_all(&eof_bytes)) => {
                     res.map_err(|_| anyhow!("EOF marker write timed out"))??;
                 }
             }

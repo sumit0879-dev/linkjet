@@ -9,9 +9,10 @@ use crate::discovery::{DiscoveredPeer, DiscoveryConfig, DiscoveryEvent, Discover
 use crate::net_utils::NetworkHooks;
 use crate::storage::{NativeStorageCommitter, StorageCommitter};
 use crate::transfer::receiver::{ReceiverCallbacks, TransferServer};
+#[cfg(unix)]
+use crate::transfer::sender::deduplicate_send_sources;
 use crate::transfer::sender::{
-    collect_send_sources, deduplicate_send_sources, send_transfer_with_id_and_cancel,
-    ProgressReporter, SendSource,
+    collect_send_sources, send_transfer_with_id_and_cancel, ProgressReporter, SendSource,
 };
 use crate::transfer::stream_io::{connect_tls, read_control_msg, write_control_msg};
 use anyhow::{anyhow, Result};
