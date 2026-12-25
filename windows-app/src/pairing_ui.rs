@@ -1,12 +1,21 @@
-use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle,
+    Win32WindowHandle, WindowHandle,
+};
 use std::num::NonZeroIsize;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 struct ParentHwnd(NonZeroIsize);
 
+impl HasDisplayHandle for ParentHwnd {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Ok(DisplayHandle::windows())
+    }
+}
+
 impl HasWindowHandle for ParentHwnd {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, raw_window_handle::HandleError> {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let handle = Win32WindowHandle::new(self.0);
         // SAFETY: `self.0` is our live top-level Win32 HWND valid for the dialog duration.
         Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
