@@ -10,8 +10,8 @@ use crate::prefs::{
     default_whats_new_notes, load_ui_prefs, save_ui_prefs, ThemeId, UiPrefs,
 };
 use crate::tray::{
-    generate_logo_rgba, register_ui_handles, set_window_hidden, ActiveTransferUi, SharedUiState,
-    TrayHandle,
+    generate_logo_rgba, main_hwnd, register_ui_handles, set_window_hidden, ActiveTransferUi,
+    SharedUiState, TrayHandle,
 };
 use crate::updater::{
     check_latest_release, download_and_launch_self_update, fetch_release_changelog, ReleaseInfo,
@@ -47,6 +47,7 @@ struct Palette {
     text_muted: Color32,
     success: Color32,
     danger: Color32,
+    danger_bg: Color32,
     warning: Color32,
     accent_text: Color32,
     is_light: bool,
@@ -66,6 +67,7 @@ impl Palette {
                 text_muted: Color32::from_rgb(148, 163, 184),
                 success: Color32::from_rgb(52, 211, 153),
                 danger: Color32::from_rgb(251, 113, 133),
+                danger_bg: Color32::from_rgb(190, 24, 60),
                 warning: Color32::from_rgb(251, 191, 36),
                 accent_text: Color32::from_rgb(9, 13, 22),
                 is_light: false,
@@ -81,6 +83,7 @@ impl Palette {
                 text_muted: Color32::from_rgb(168, 162, 158),
                 success: Color32::from_rgb(74, 222, 128),
                 danger: Color32::from_rgb(244, 63, 94),
+                danger_bg: Color32::from_rgb(190, 18, 60),
                 warning: Color32::from_rgb(250, 204, 21),
                 accent_text: Color32::from_rgb(16, 12, 8),
                 is_light: false,
@@ -96,6 +99,7 @@ impl Palette {
                 text_muted: Color32::from_rgb(148, 184, 172),
                 success: Color32::from_rgb(52, 211, 153),
                 danger: Color32::from_rgb(251, 113, 133),
+                danger_bg: Color32::from_rgb(190, 24, 60),
                 warning: Color32::from_rgb(251, 191, 36),
                 accent_text: Color32::from_rgb(7, 17, 14),
                 is_light: false,
@@ -111,6 +115,7 @@ impl Palette {
                 text_muted: Color32::from_rgb(186, 156, 168),
                 success: Color32::from_rgb(52, 211, 153),
                 danger: Color32::from_rgb(239, 68, 68),
+                danger_bg: Color32::from_rgb(185, 28, 28),
                 warning: Color32::from_rgb(251, 191, 36),
                 accent_text: Color32::WHITE,
                 is_light: false,
@@ -126,6 +131,7 @@ impl Palette {
                 text_muted: Color32::from_rgb(100, 116, 139),
                 success: Color32::from_rgb(16, 185, 129),
                 danger: Color32::from_rgb(225, 29, 72),
+                danger_bg: Color32::from_rgb(190, 18, 60),
                 warning: Color32::from_rgb(217, 119, 6),
                 accent_text: Color32::WHITE,
                 is_light: true,
@@ -163,9 +169,11 @@ pub struct LinkJetGuiApp {
     autostart_cached: bool,
     last_theme_applied: Option<ThemeId>,
     hwnd_registered: bool,
-    picking_files_open: bool,
-    picking_folder_open: bool,
-    picking_save_open: bool,
+    picking_files_open: Arc<std::sync::atomic::AtomicBool>,
+    picking_folder_open: Arc<std::sync::atomic::AtomicBool>,
+    picking_save_open: Arc<std::sync::atomic::AtomicBool>,
+    confirm_clear_history: bool,
+    logo_tex: Option<egui::TextureHandle>,
 }
 
 impl LinkJetGuiApp {
@@ -240,9 +248,11 @@ impl LinkJetGuiApp {
                     autostart_cached: is_autostart_enabled(),
                     last_theme_applied: None,
                     hwnd_registered: false,
-                    picking_files_open: false,
-                    picking_folder_open: false,
-                    picking_save_open: false,
+                    picking_files_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    picking_folder_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    picking_save_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    confirm_clear_history: false,
+                    logo_tex: None,
                 };
 
                 app.extract_and_register_hwnd(cc);
@@ -311,7 +321,16 @@ impl LinkJetGuiApp {
         style.spacing.item_spacing = Vec2::new(10.0, 10.0);
         style.spacing.button_padding = Vec2::new(14.0, 8.0);
         style.spacing.interact_size.y = 32.0;
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
         ctx.set_style(style);
+    }
+
+    fn ensure_logo_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
+        self.logo_tex.get_or_insert_with(|| {
+            let (rgba, w, h) = generate_logo_rgba(96);
+            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            ctx.load_texture("linkjet_logo_96", img, egui::TextureOptions::LINEAR)
+        })
     }
 
     fn fetch_current_release_notes_async(&self) {
@@ -325,60 +344,59 @@ impl LinkJetGuiApp {
     }
 
     fn trigger_send_files(&mut self) {
-        if self.picking_files_open {
+        use std::sync::atomic::Ordering;
+        if self.picking_files_open.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.picking_files_open = true;
         let btx = self.batch_tx.clone();
-        let st = self.shared_state.clone();
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _ = flag;
+        let flag = self.picking_files_open.clone();
+        let hwnd = main_hwnd();
         std::thread::spawn(move || {
-            if let Some(files) = pick_files_fallback_dialog() {
+            if let Some(files) = pick_files_fallback_dialog(hwnd) {
                 for p in files {
                     let _ = btx.send(p);
                 }
             }
-            if let Ok(mut g) = st.lock() {
-                g.registry_dirty = true;
-            }
+            flag.store(false, Ordering::Release);
             crate::tray::request_ui_repaint();
         });
-        // Reset flag shortly after spawn; OS modal file picker tracks itself
-        self.picking_files_open = false;
     }
 
     fn trigger_send_folder(&mut self) {
-        if self.picking_folder_open {
+        use std::sync::atomic::Ordering;
+        if self.picking_folder_open.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.picking_folder_open = true;
         let btx = self.batch_tx.clone();
+        let flag = self.picking_folder_open.clone();
+        let hwnd = main_hwnd();
         std::thread::spawn(move || {
-            if let Some(folder) = pick_folder_to_send_dialog() {
+            if let Some(folder) = pick_folder_to_send_dialog(hwnd) {
                 let _ = btx.send(folder);
             }
+            flag.store(false, Ordering::Release);
             crate::tray::request_ui_repaint();
         });
-        self.picking_folder_open = false;
     }
 
     fn trigger_choose_save_folder(&mut self) {
-        if self.picking_save_open {
+        use std::sync::atomic::Ordering;
+        if self.picking_save_open.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.picking_save_open = true;
         let st = self.shared_state.clone();
+        let flag = self.picking_save_open.clone();
+        let hwnd = main_hwnd();
         std::thread::spawn(move || {
-            let picked = pick_save_folder_dialog();
+            let picked = pick_save_folder_dialog(hwnd);
             if let Some(folder) = picked {
                 if let Ok(mut g) = st.lock() {
                     g.pending_save_dir = Some(Some(folder));
                 }
             }
+            flag.store(false, Ordering::Release);
             crate::tray::request_ui_repaint();
         });
-        self.picking_save_open = false;
     }
 
     fn start_update_check(&mut self) {
@@ -454,10 +472,12 @@ impl LinkJetGuiApp {
         }
     }
 
-    fn process_shared_flags(&mut self, ctx: &egui::Context) {
+    fn process_shared_flags(&mut self, ctx: &egui::Context) -> bool {
         let mut need_refresh_reg = false;
         let mut pending_save = None;
         let mut show_req = false;
+        let mut exit_req = false;
+        let mut clear_pin = false;
 
         if let Ok(mut st) = self.shared_state.lock() {
             if st.show_window_requested {
@@ -468,9 +488,20 @@ impl LinkJetGuiApp {
                 st.registry_dirty = false;
                 need_refresh_reg = true;
             }
+            if st.exit_requested {
+                exit_req = true;
+            }
+            if st.clear_pin_input {
+                st.clear_pin_input = false;
+                clear_pin = true;
+            }
             if let Some(p) = st.pending_save_dir.take() {
                 pending_save = Some(p);
             }
+        }
+
+        if clear_pin {
+            self.pin_input.clear();
         }
 
         if show_req {
@@ -503,6 +534,7 @@ impl LinkJetGuiApp {
                 }
             }
         }
+        exit_req
     }
 }
 
@@ -511,16 +543,24 @@ impl eframe::App for LinkJetGuiApp {
         self.apply_theme(ctx);
         let p = Palette::from_theme(self.prefs.theme);
 
-        // Close button ("X") hides to System Tray cleanly; Tray Quit exits.
+        self.poll_updater_messages();
+        let exit_req = self.process_shared_flags(ctx);
+
+        // Close button ("X") hides to System Tray cleanly; Tray Quit exits cleanly.
         if ctx.input(|i| i.viewport().close_requested()) {
+            if exit_req {
+                self.engine.stop();
+                return;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             set_window_hidden(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             return;
         }
-
-        self.poll_updater_messages();
-        self.process_shared_flags(ctx);
+        if exit_req {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         // Handle dropped files anywhere on the window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -578,62 +618,94 @@ impl eframe::App for LinkJetGuiApp {
         };
         ctx.request_repaint_after(repaint_iv);
 
+        let logo_id = self.ensure_logo_texture(ctx).id();
+
         egui::CentralPanel::default()
             .frame(Frame::none().fill(p.bg).inner_margin(Margin::same(18.0)))
             .show(ctx, |ui| {
-                draw_header(
-                    ui,
-                    p,
-                    time,
-                    paired_live.as_ref().map(|x| (x.0.as_str(), x.2)),
-                    active_transfer.is_some(),
-                );
+                let cockpit_w = ui.available_width().min(680.0);
+                let avail_h = ui.available_height();
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(cockpit_w, avail_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            draw_header(
+                                ui,
+                                p,
+                                time,
+                                logo_id,
+                                paired_live.as_ref().map(|x| (x.0.as_str(), x.2)),
+                                active_transfer.is_some(),
+                            );
 
-                ui.add_space(12.0);
-                draw_tab_bar(
-                    ui,
-                    p,
-                    &mut self.active_tab,
-                    cfg.recent_transfers.len(),
-                    self.available_release.is_some(),
-                );
-                ui.add_space(12.0);
+                            ui.add_space(12.0);
+                            draw_tab_bar(
+                                ui,
+                                p,
+                                &mut self.active_tab,
+                                cfg.recent_transfers.len(),
+                                self.available_release.is_some(),
+                            );
+                            ui.add_space(12.0);
 
-                if let Some((msg, is_err)) = status_banner {
-                    draw_banner(ui, p, &msg, is_err, || {
-                        if let Ok(mut st) = self.shared_state.lock() {
-                            st.status_banner = None;
-                        }
-                    });
-                    ui.add_space(10.0);
-                }
-
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match self.active_tab {
-                            Tab::Transfer => {
-                                self.draw_transfer_tab(
+                            if is_drag_hover {
+                                draw_banner(
                                     ui,
                                     p,
-                                    time,
-                                    &cfg,
-                                    &disc,
-                                    paired_live.as_ref(),
-                                    active_transfer.as_ref(),
-                                    is_drag_hover,
+                                    "Drop files or folders anywhere to send via LinkJet.",
+                                    false,
+                                    || {},
                                 );
+                                ui.add_space(10.0);
                             }
-                            Tab::History => {
-                                self.draw_history_tab(ui, p, &cfg.recent_transfers);
+
+                            if let Some((msg, is_err)) = status_banner {
+                                draw_banner(ui, p, &msg, is_err, || {
+                                    if let Ok(mut st) = self.shared_state.lock() {
+                                        st.status_banner = None;
+                                    }
+                                });
+                                ui.add_space(10.0);
                             }
-                            Tab::Settings => {
-                                self.draw_settings_tab(ui, p, &cfg);
-                            }
-                        }
-                        ui.add_space(10.0);
-                    });
+
+                            ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(cockpit_w);
+                                    match self.active_tab {
+                                        Tab::Transfer => {
+                                            self.draw_transfer_tab(
+                                                ui,
+                                                p,
+                                                time,
+                                                &cfg,
+                                                &disc,
+                                                paired_live.as_ref(),
+                                                active_transfer.as_ref(),
+                                                is_drag_hover,
+                                            );
+                                        }
+                                        Tab::History => {
+                                            self.draw_history_tab(ui, p, &cfg.recent_transfers);
+                                        }
+                                        Tab::Settings => {
+                                            self.draw_settings_tab(ui, p, &cfg);
+                                        }
+                                    }
+                                    ui.add_space(12.0);
+                                });
+                        },
+                    );
+                });
             });
+
+        let has_modal = pin_prompt.is_some()
+            || (confirm_unpair && paired_live.is_some())
+            || self.show_whats_new_modal;
+        if has_modal {
+            draw_modal_backdrop(ctx, p);
+        }
 
         // Overlays
         if let Some(prompt) = pin_prompt {
@@ -708,7 +780,7 @@ impl LinkJetGuiApp {
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pill_button(ui, "Unpair", p.danger, Color32::WHITE).clicked() {
+                        if pill_button(ui, "Unpair", p.danger_bg, Color32::WHITE).clicked() {
                             if let Ok(mut st) = self.shared_state.lock() {
                                 st.confirm_unpair = true;
                             }
@@ -800,8 +872,9 @@ impl LinkJetGuiApp {
 
         ui.add_space(12.0);
 
-        // 3. Quick Send Drop Zone & Properly Centered Action Buttons
-        let can_send = paired_live.is_some();
+        // 3. Quick Send Drop Zone & Evenly Aligned Action Buttons
+        let peer_online = paired_live.is_some_and(|x| x.2);
+        let can_send = peer_online;
         let drop_fill = if is_drag_hover {
             Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 32)
         } else {
@@ -817,14 +890,16 @@ impl LinkJetGuiApp {
             .fill(drop_fill)
             .stroke(drop_stroke)
             .rounding(Rounding::same(16.0))
-            .inner_margin(Margin::symmetric(18.0, 22.0))
+            .inner_margin(Margin::symmetric(18.0, 20.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
                     let headline = if is_drag_hover {
                         "Drop files or folders to send now"
-                    } else if can_send {
+                    } else if peer_online {
                         "Send Files or Entire Folders"
+                    } else if paired_live.is_some() {
+                        "Waiting for paired device on Hotspot / Wi-Fi"
                     } else {
                         "Pair your phone first to start sending"
                     };
@@ -835,54 +910,70 @@ impl LinkJetGuiApp {
                             .color(if is_drag_hover { p.accent } else { p.text_primary }),
                     );
                     ui.add_space(4.0);
+                    let sub_copy = if peer_online {
+                        "Drag & drop here, right-click in Explorer, or press Ctrl+Alt+L."
+                    } else if paired_live.is_some() {
+                        "Turn on Hotspot or connect both devices to the same Wi-Fi to enable sending."
+                    } else {
+                        "Tap Pair with PIN above when your Android phone appears on LAN."
+                    };
                     ui.label(
-                        RichText::new(
-                            "Drag & drop here, right-click in Explorer, or press Ctrl+Alt+L.",
-                        )
-                        .size(12.5)
-                        .color(p.text_muted),
+                        RichText::new(sub_copy)
+                            .size(12.5)
+                            .color(p.text_muted),
                     );
                 });
 
                 ui.add_space(14.0);
 
-                // Evenly split 2-column grid so buttons are truly balanced and aligned
-                let avail = ui.available_width();
+                // Scope item_spacing.x cleanly so 2*btn_w + gap == avail with zero overflow
                 let gap = 10.0_f32;
-                let btn_w = ((avail - gap) * 0.5).max(120.0);
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(can_send, |ui| {
-                        let send_f = ui.add_sized(
-                            Vec2::new(btn_w, 38.0),
-                            egui::Button::new(
-                                RichText::new("Send files")
-                                    .color(p.accent_text)
-                                    .strong()
-                                    .size(14.0),
-                            )
-                            .fill(p.accent)
-                            .rounding(Rounding::same(10.0)),
-                        );
-                        if send_f.clicked() {
-                            self.trigger_send_files();
-                        }
+                let avail = ui.available_width();
+                let btn_w = ((avail - gap) * 0.5).max(110.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.horizontal(|ui| {
+                        let primary_fill = if can_send { p.accent } else { p.surface_alt };
+                        let primary_txt = if can_send { p.accent_text } else { p.text_muted };
+                        let secondary_stroke = if can_send {
+                            Stroke::new(1.3_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.border)
+                        };
+                        let secondary_txt = if can_send { p.text_primary } else { p.text_muted };
 
-                        ui.add_space(gap);
+                        ui.add_enabled_ui(can_send, |ui| {
+                            let send_f = ui.add_sized(
+                                Vec2::new(btn_w, 40.0),
+                                egui::Button::new(
+                                    RichText::new("Send files")
+                                        .color(primary_txt)
+                                        .strong()
+                                        .size(14.0),
+                                )
+                                .fill(primary_fill)
+                                .rounding(Rounding::same(10.0)),
+                            );
+                            if send_f.clicked() {
+                                self.trigger_send_files();
+                            }
 
-                        let send_d = ui.add_sized(
-                            Vec2::new(btn_w, 38.0),
-                            egui::Button::new(
-                                RichText::new("Send folder")
-                                    .color(Color32::WHITE)
-                                    .strong()
-                                    .size(14.0),
-                            )
-                            .fill(p.accent_secondary)
-                            .rounding(Rounding::same(10.0)),
-                        );
-                        if send_d.clicked() {
-                            self.trigger_send_folder();
-                        }
+                            let send_d = ui.add_sized(
+                                Vec2::new(btn_w, 40.0),
+                                egui::Button::new(
+                                    RichText::new("Send folder")
+                                        .color(secondary_txt)
+                                        .strong()
+                                        .size(14.0),
+                                )
+                                .fill(p.surface_alt)
+                                .stroke(secondary_stroke)
+                                .rounding(Rounding::same(10.0)),
+                            );
+                            if send_d.clicked() {
+                                self.trigger_send_folder();
+                            }
+                        });
                     });
                 });
             });
@@ -893,38 +984,55 @@ impl LinkJetGuiApp {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Incoming Save Location")
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                    let dest_text = match &cfg.save_dir {
-                        Some(dir) if cfg.use_linkjet_subfolder => {
-                            format!("{}\\LinkJet", dir.display())
-                        }
-                        Some(dir) => dir.display().to_string(),
-                        None => "Not configured yet (required for receiving)".to_string(),
-                    };
-                    ui.label(
-                        RichText::new(dest_text)
-                            .size(13.0)
-                            .strong()
-                            .color(if cfg.save_dir.is_some() {
-                                p.text_primary
-                            } else {
-                                p.warning
-                            }),
-                    );
+                let open_target = cfg.save_dir.as_ref().map(|dir| {
+                    let sub = dir.join("LinkJet");
+                    if cfg.use_linkjet_subfolder && sub.exists() {
+                        sub
+                    } else {
+                        dir.clone()
+                    }
                 });
+                let btns_reserve = if cfg.save_dir.is_some() { 154.0 } else { 82.0 };
+                let text_w = (ui.available_width() - btns_reserve).max(120.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_w, 36.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.label(
+                            RichText::new("Incoming Save Location")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        let dest_text = match &cfg.save_dir {
+                            Some(dir) if cfg.use_linkjet_subfolder => {
+                                format!("{}\\LinkJet", dir.display())
+                            }
+                            Some(dir) => dir.display().to_string(),
+                            None => "Not configured yet (required for receiving)".to_string(),
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(dest_text)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if cfg.save_dir.is_some() {
+                                        p.text_primary
+                                    } else {
+                                        p.warning
+                                    }),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if outline_button(ui, p, "Change").clicked() {
                         self.trigger_choose_save_folder();
                     }
-                    if let Some(ref dir) = cfg.save_dir {
+                    if let Some(ref target) = open_target {
                         ui.add_space(6.0);
                         if outline_button(ui, p, "Open").clicked() {
-                            open_path_in_explorer(dir);
+                            open_path_in_explorer(target);
                         }
                     }
                 });
@@ -946,15 +1054,26 @@ impl LinkJetGuiApp {
                     .color(p.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !transfers.is_empty()
-                    && pill_button(ui, "Clear history", p.danger, Color32::WHITE).clicked()
-                {
-                    if let Err(e) = self.engine.clear_transfer_history() {
-                        if let Ok(mut st) = self.shared_state.lock() {
-                            st.status_banner = Some((format!("Failed to clear: {e}"), true));
+                if !transfers.is_empty() {
+                    if self.confirm_clear_history {
+                        if pill_button(ui, "Confirm clear", p.danger_bg, Color32::WHITE).clicked() {
+                            self.confirm_clear_history = false;
+                            if let Err(e) = self.engine.clear_transfer_history() {
+                                if let Ok(mut st) = self.shared_state.lock() {
+                                    st.status_banner = Some((format!("Failed to clear: {e}"), true));
+                                }
+                            } else if let Ok(mut st) = self.shared_state.lock() {
+                                st.status_banner =
+                                    Some(("Transfer history cleared.".to_string(), false));
+                            }
                         }
-                    } else if let Ok(mut st) = self.shared_state.lock() {
-                        st.status_banner = Some(("Transfer history cleared.".to_string(), false));
+                        ui.add_space(6.0);
+                        if outline_button(ui, p, "Cancel").clicked() {
+                            self.confirm_clear_history = false;
+                        }
+                    } else if pill_button(ui, "Clear history", p.danger_bg, Color32::WHITE).clicked()
+                    {
+                        self.confirm_clear_history = true;
                     }
                 }
             });
@@ -1009,22 +1128,36 @@ impl LinkJetGuiApp {
                         });
 
                     ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(&rec.file_name)
-                                .size(13.5)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        let when = format_relative_time(rec.timestamp_unix);
-                        let sub = format!(
-                            "{} • {} • {}",
-                            format_bytes(rec.total_bytes),
-                            rec.peer_name,
-                            when
-                        );
-                        ui.label(RichText::new(sub).size(11.5).color(p.text_muted));
-                    });
+                    let open_reserve = if rec.destination_path.is_some() { 76.0 } else { 8.0 };
+                    let text_w = (ui.available_width() - open_reserve).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 36.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&rec.file_name)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(p.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            let when = format_relative_time(rec.timestamp_unix);
+                            let sub = format!(
+                                "{} • {} • {}",
+                                format_bytes(rec.total_bytes),
+                                rec.peer_name,
+                                when
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub).size(11.5).color(p.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some(ref dest) = rec.destination_path {
@@ -1065,7 +1198,7 @@ impl LinkJetGuiApp {
                     } else {
                         Stroke::new(1.0_f32, p.border)
                     };
-                    let btn = Frame::none()
+                    let btn_resp = Frame::none()
                         .fill(if selected { p.surface_alt } else { p.bg })
                         .stroke(stroke)
                         .rounding(Rounding::same(10.0))
@@ -1088,8 +1221,9 @@ impl LinkJetGuiApp {
                             });
                         })
                         .response
-                        .interact(Sense::click());
-                    if btn.clicked() {
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if btn_resp.clicked() {
                         self.prefs.theme = theme;
                         save_ui_prefs(&self.data_dir, &self.prefs);
                         self.last_theme_applied = None;
@@ -1108,12 +1242,21 @@ impl LinkJetGuiApp {
                 if (changed && pill_button(ui, "Save name", p.accent, p.accent_text).clicked())
                     || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
-                    let _ = self.engine.set_device_name(self.device_name_draft.clone());
-                    if let Ok(mut st) = self.shared_state.lock() {
-                        st.status_banner = Some((
-                            "Device name saved (takes effect on next discovery/start).".to_string(),
-                            false,
-                        ));
+                    match self.engine.set_device_name(self.device_name_draft.clone()) {
+                        Ok(()) => {
+                            if let Ok(mut st) = self.shared_state.lock() {
+                                st.status_banner = Some((
+                                    "Device name updated and broadcast live on LAN.".to_string(),
+                                    false,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.device_name_draft = cfg.device_name.clone();
+                            if let Ok(mut st) = self.shared_state.lock() {
+                                st.status_banner = Some((e.to_string(), true));
+                            }
+                        }
                     }
                 }
             });
@@ -1182,24 +1325,53 @@ impl LinkJetGuiApp {
                 } else {
                     unregister_context_menu()
                 };
-                if res.is_ok() {
-                    self.ctx_registered_cached = ctx_reg;
-                    self.tray.ctx_menu_item.set_checked(ctx_reg);
+                match res {
+                    Ok(()) => {
+                        self.ctx_registered_cached = ctx_reg;
+                        self.tray.ctx_menu_item.set_checked(ctx_reg);
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = self.shared_state.lock() {
+                            st.status_banner = Some((format!("Context menu error: {e}"), true));
+                        }
+                    }
                 }
             }
 
             let mut auto = self.autostart_cached;
             if ui.checkbox(&mut auto, "Start LinkJet with Windows").changed() {
-                if set_autostart(&self.exe_path, auto).is_ok() {
-                    self.autostart_cached = auto;
-                    self.tray.autostart_item.set_checked(auto);
+                match set_autostart(&self.exe_path, auto) {
+                    Ok(()) => {
+                        self.autostart_cached = auto;
+                        self.tray.autostart_item.set_checked(auto);
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = self.shared_state.lock() {
+                            st.status_banner = Some((format!("Autostart error: {e}"), true));
+                        }
+                    }
                 }
             }
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if outline_button(ui, p, "Allow Windows Firewall").clicked() {
-                    add_firewall_rules();
+                    match add_firewall_rules() {
+                        Ok(()) => {
+                            if let Ok(mut st) = self.shared_state.lock() {
+                                st.status_banner = Some((
+                                    "Windows Firewall rules requested for LAN ports 48555/48556."
+                                        .to_string(),
+                                    false,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = self.shared_state.lock() {
+                                st.status_banner = Some((e.to_string(), true));
+                            }
+                        }
+                    }
                 }
                 ui.label(
                     RichText::new("Global send shortcut: Ctrl+Alt+L")
@@ -1303,11 +1475,21 @@ impl LinkJetGuiApp {
     }
 
     fn draw_pin_modal(&mut self, ctx: &egui::Context, p: Palette, prompt: crate::tray::PinPromptUi) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if prompt.display_pin.is_none() {
+                self.pin_input.clear();
+                self.engine.cancel_pairing(prompt.session_id);
+            }
+            if let Ok(mut st) = self.shared_state.lock() {
+                st.pin_prompt = None;
+            }
+            return;
+        }
         egui::Window::new("4-Digit Device Pairing")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(360.0, 235.0))
+            .fixed_size(Vec2::new(360.0, 275.0))
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.surface)
@@ -1317,11 +1499,14 @@ impl LinkJetGuiApp {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(&prompt.peer_name)
-                            .strong()
-                            .size(16.5)
-                            .color(p.text_primary),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&prompt.peer_name)
+                                .strong()
+                                .size(16.5)
+                                .color(p.text_primary),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(8.0);
                     if let Some(ref pin) = prompt.display_pin {
@@ -1346,8 +1531,12 @@ impl LinkJetGuiApp {
                                 );
                             });
                         ui.add_space(12.0);
-                        if outline_button(ui, p, "Dismiss").clicked() {
+                        if outline_button(ui, p, "Hide").clicked() {
                             if let Ok(mut st) = self.shared_state.lock() {
+                                st.status_banner = Some((
+                                    format!("Pairing PIN for {}: {pin}", prompt.peer_name),
+                                    false,
+                                ));
                                 st.pin_prompt = None;
                             }
                         }
@@ -1359,7 +1548,10 @@ impl LinkJetGuiApp {
                         );
                         if let Some(ref hint) = prompt.error_hint {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(hint).size(12.5).color(p.danger));
+                            ui.add(
+                                egui::Label::new(RichText::new(hint).size(12.5).color(p.danger))
+                                    .wrap(),
+                            );
                         }
                         ui.add_space(8.0);
                         let resp = ui.add(
@@ -1380,49 +1572,60 @@ impl LinkJetGuiApp {
                         if self.pin_input.len() > 4 {
                             self.pin_input.truncate(4);
                         }
-                        let enter_hit = resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter_hit = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && (resp.has_focus() || resp.lost_focus());
 
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            let valid = self.pin_input.len() == 4;
-                            if ui
-                                .add_enabled(
-                                    valid,
-                                    egui::Button::new(
-                                        RichText::new("Verify & Pair")
-                                            .color(p.accent_text)
-                                            .strong(),
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(220.0, 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let valid = self.pin_input.len() == 4;
+                                if ui
+                                    .add_enabled(
+                                        valid,
+                                        egui::Button::new(
+                                            RichText::new("Verify & Pair")
+                                                .color(if valid { p.accent_text } else { p.text_muted })
+                                                .strong(),
+                                        )
+                                        .fill(if valid { p.accent } else { p.surface_alt })
+                                        .rounding(Rounding::same(10.0))
+                                        .min_size(Vec2::new(118.0, 32.0)),
                                     )
-                                    .fill(p.accent)
-                                    .rounding(Rounding::same(10.0)),
-                                )
-                                .clicked()
-                                || (enter_hit && valid)
-                            {
-                                let pin = self.pin_input.clone();
-                                self.pin_input.clear();
-                                let _ = self.engine.submit_pair_pin(prompt.session_id, pin);
-                            }
-                            if outline_button(ui, p, "Cancel").clicked() {
-                                self.pin_input.clear();
-                                self.engine.cancel_pairing(prompt.session_id);
-                                if let Ok(mut st) = self.shared_state.lock() {
-                                    st.pin_prompt = None;
+                                    .clicked()
+                                    || (enter_hit && valid)
+                                {
+                                    let pin = self.pin_input.clone();
+                                    self.pin_input.clear();
+                                    let _ = self.engine.submit_pair_pin(prompt.session_id, pin);
                                 }
-                            }
-                        });
+                                if outline_button(ui, p, "Cancel").clicked() {
+                                    self.pin_input.clear();
+                                    self.engine.cancel_pairing(prompt.session_id);
+                                    if let Ok(mut st) = self.shared_state.lock() {
+                                        st.pin_prompt = None;
+                                    }
+                                }
+                            },
+                        );
                     }
                 });
             });
     }
 
     fn draw_unpair_confirm_modal(&mut self, ctx: &egui::Context, p: Palette, peer_name: &str) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if let Ok(mut st) = self.shared_state.lock() {
+                st.confirm_unpair = false;
+            }
+            return;
+        }
         egui::Window::new("Unpair Device")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(340.0, 150.0))
+            .fixed_size(Vec2::new(340.0, 155.0))
             .frame(
                 Frame::window(&ctx.style())
                     .fill(p.surface)
@@ -1431,33 +1634,42 @@ impl LinkJetGuiApp {
                     .inner_margin(Margin::same(16.0)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("Unpair from {peer_name}?"))
-                        .size(16.0)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Any active transfer will stop, and a 4-digit PIN will be required to reconnect.")
-                        .size(12.5)
-                        .color(p.text_muted),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if pill_button(ui, "Unpair now", p.danger, Color32::WHITE).clicked() {
-                        if let Err(e) = self.engine.unpair() {
-                            if let Ok(mut st) = self.shared_state.lock() {
-                                st.status_banner = Some((format!("Unpair failed: {e}"), true));
-                                st.confirm_unpair = false;
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(format!("Unpair from {peer_name}?"))
+                            .size(16.0)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Any active transfer will stop, and a 4-digit PIN will be required to reconnect.")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(14.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(220.0, 34.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if pill_button(ui, "Unpair now", p.danger_bg, Color32::WHITE).clicked() {
+                                if let Err(e) = self.engine.unpair() {
+                                    if let Ok(mut st) = self.shared_state.lock() {
+                                        st.status_banner = Some((format!("Unpair failed: {e}"), true));
+                                        st.confirm_unpair = false;
+                                    }
+                                }
                             }
-                        }
-                    }
-                    if outline_button(ui, p, "Keep paired").clicked() {
-                        if let Ok(mut st) = self.shared_state.lock() {
-                            st.confirm_unpair = false;
-                        }
-                    }
+                            if outline_button(ui, p, "Keep paired").clicked() {
+                                if let Ok(mut st) = self.shared_state.lock() {
+                                    st.confirm_unpair = false;
+                                }
+                            }
+                        },
+                    );
                 });
             });
     }
@@ -1530,84 +1742,111 @@ fn outline_button(ui: &mut egui::Ui, p: Palette, label: &str) -> egui::Response 
     )
 }
 
+fn draw_modal_backdrop(ctx: &egui::Context, p: Palette) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let tint = if p.is_light {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 95)
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 145)
+            };
+            ui.painter().rect_filled(rect, Rounding::ZERO, tint);
+        });
+}
+
 fn draw_header(
     ui: &mut egui::Ui,
     p: Palette,
     time: f64,
+    logo_id: egui::TextureId,
     paired: Option<(&str, bool)>,
     transferring: bool,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(14.0), p.surface);
-    painter.rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0_f32, p.border));
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+            if transferring {
+                let phase = (time * 1.4 % 1.0) as f32;
+                let alpha = ((1.0 - phase) * 150.0) as u8;
+                ui.painter().circle_stroke(
+                    logo_rect.center(),
+                    18.0 + phase * 8.0,
+                    Stroke::new(
+                        1.8_f32,
+                        Color32::from_rgba_unmultiplied(
+                            p.accent.r(),
+                            p.accent.g(),
+                            p.accent.b(),
+                            alpha,
+                        ),
+                    ),
+                );
+            }
+            ui.painter().image(
+                logo_id,
+                logo_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
 
-    // Animated logo emblem on left
-    let logo_center = Pos2::new(rect.min.x + 30.0, rect.center().y);
-    let badge_rect = Rect::from_center_size(logo_center, Vec2::splat(34.0));
-    painter.rect_filled(badge_rect, Rounding::same(9.0), p.accent);
-    if transferring {
-        let phase = (time * 1.4 % 1.0) as f32;
-        let alpha = ((1.0 - phase) * 140.0) as u8;
-        painter.circle_stroke(
-            logo_center,
-            18.0 + phase * 10.0,
-            Stroke::new(
-                1.8_f32,
-                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), alpha),
-            ),
-        );
-    }
-    // Draw lightning bolt as 2 convex quads so egui renders sharp notches cleanly
-    let b = badge_rect;
-    let p0 = Pos2::new(b.min.x + b.width() * 0.56, b.min.y + b.height() * 0.16);
-    let p1 = Pos2::new(b.min.x + b.width() * 0.25, b.min.y + b.height() * 0.56);
-    let p2 = Pos2::new(b.min.x + b.width() * 0.48, b.min.y + b.height() * 0.56);
-    let p3 = Pos2::new(b.min.x + b.width() * 0.42, b.min.y + b.height() * 0.84);
-    let p4 = Pos2::new(b.min.x + b.width() * 0.75, b.min.y + b.height() * 0.44);
-    let p5 = Pos2::new(b.min.x + b.width() * 0.52, b.min.y + b.height() * 0.44);
-    for tri in [
-        vec![p0, p5, p1],
-        vec![p5, p2, p1],
-        vec![p5, p4, p3],
-        vec![p5, p3, p2],
-    ] {
-        painter.add(egui::Shape::convex_polygon(tri, Color32::WHITE, Stroke::NONE));
-    }
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("LinkJet")
+                        .size(18.5)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new(format!("v{APP_VERSION} • Sumit Solanki"))
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            });
 
-    painter.text(
-        Pos2::new(rect.min.x + 56.0, rect.center().y - 9.0),
-        Align2::LEFT_CENTER,
-        "LinkJet",
-        FontId::proportional(19.0),
-        p.text_primary,
-    );
-    painter.text(
-        Pos2::new(rect.min.x + 56.0, rect.center().y + 10.0),
-        Align2::LEFT_CENTER,
-        format!("v{APP_VERSION} by Sumit Solanki"),
-        FontId::proportional(11.5),
-        p.text_muted,
-    );
+            let (status_label, status_col) = if transferring {
+                ("Transferring".to_string(), p.accent_secondary)
+            } else if let Some((name, online)) = paired {
+                if online {
+                    (format!("Online • {name}"), p.success)
+                } else {
+                    (format!("Offline • {name}"), p.warning)
+                }
+            } else {
+                ("Ready to pair".to_string(), p.accent)
+            };
 
-    let (status_label, status_col) = if transferring {
-        ("Transferring".to_string(), p.accent_secondary)
-    } else if let Some((name, online)) = paired {
-        if online {
-            (format!("Online • {name}"), p.success)
-        } else {
-            (format!("Offline • {name}"), p.warning)
-        }
-    } else {
-        ("Ready to pair".to_string(), p.accent)
-    };
-    painter.text(
-        Pos2::new(rect.max.x - 16.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        status_label,
-        FontId::proportional(12.5),
-        status_col,
-    );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(
+                        status_col.r(),
+                        status_col.g(),
+                        status_col.b(),
+                        if p.is_light { 24 } else { 32 },
+                    ))
+                    .stroke(Stroke::new(1.0_f32, status_col))
+                    .rounding(Rounding::same(99.0))
+                    .inner_margin(Margin::symmetric(10.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(175.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(status_col),
+                            )
+                            .truncate(),
+                        );
+                    });
+            });
+        });
+    });
 }
 
 fn draw_tab_bar(
@@ -1634,26 +1873,30 @@ fn draw_tab_bar(
     ];
     let avail = ui.available_width();
     let gap = 8.0_f32;
-    let w = ((avail - gap * 2.0) / 3.0).max(90.0);
-    ui.horizontal(|ui| {
-        for (i, (tab, label)) in tabs.into_iter().enumerate() {
-            if i > 0 {
-                ui.add_space(gap);
+    let w = ((avail - gap * 2.0) / 3.0).max(86.0);
+    // Scope item_spacing.x == gap cleanly with zero double-spacing overflow
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        ui.horizontal(|ui| {
+            for (tab, label) in tabs {
+                let selected = *active_tab == tab;
+                let fill = if selected { p.accent } else { p.surface };
+                let txt = if selected { p.accent_text } else { p.text_primary };
+                let resp = ui.add_sized(
+                    Vec2::new(w, 34.0),
+                    egui::Button::new(RichText::new(label).color(txt).strong().size(13.0))
+                        .fill(fill)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if selected { p.accent } else { p.border },
+                        ))
+                        .rounding(Rounding::same(10.0)),
+                );
+                if resp.clicked() {
+                    *active_tab = tab;
+                }
             }
-            let selected = *active_tab == tab;
-            let fill = if selected { p.accent } else { p.surface };
-            let txt = if selected { p.accent_text } else { p.text_primary };
-            let resp = ui.add_sized(
-                Vec2::new(w, 34.0),
-                egui::Button::new(RichText::new(label).color(txt).strong().size(13.0))
-                    .fill(fill)
-                    .stroke(Stroke::new(1.0_f32, if selected { p.accent } else { p.border }))
-                    .rounding(Rounding::same(10.0)),
-            );
-            if resp.clicked() {
-                *active_tab = tab;
-            }
-        }
+        });
     });
 }
 
@@ -1672,7 +1915,19 @@ fn draw_banner(ui: &mut egui::Ui, p: Palette, msg: &str, is_err: bool, on_close:
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(msg).color(p.text_primary).size(12.5));
+                let msg_w = (ui.available_width() - 78.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(msg_w, 20.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(msg).color(p.text_primary).size(12.5),
+                            )
+                            .wrap(),
+                        );
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Dismiss").clicked() {
                         on_close();
@@ -1723,7 +1978,7 @@ fn draw_active_transfer_card<F: FnOnce()>(
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pill_button(ui, "Cancel", p.danger, Color32::WHITE).clicked() {
+                    if pill_button(ui, "Cancel", p.danger_bg, Color32::WHITE).clicked() {
                         on_cancel();
                     }
                 });

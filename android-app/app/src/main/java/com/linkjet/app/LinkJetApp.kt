@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import uniffi.linkjet_core.AndroidBridge
 import uniffi.linkjet_core.EngineEventListener
 import uniffi.linkjet_core.FfiEngineEvent
@@ -87,7 +89,8 @@ data class LinkJetUiState(
     val updateUi: UpdateUiState = UpdateUiState.Idle,
     val showWhatsNew: Boolean = false,
     val whatsNewNotes: String = LinkJetApp.defaultWhatsNewNotes(),
-    val preparingSend: Boolean = false
+    val preparingSend: Boolean = false,
+    val isPairing: Boolean = false
 )
 
 class LinkJetApp : Application() {
@@ -105,8 +108,11 @@ class LinkJetApp : Application() {
     private val _uiState = MutableStateFlow(LinkJetUiState())
     val uiState: StateFlow<LinkJetUiState> = _uiState.asStateFlow()
 
-    private val _alerts = MutableSharedFlow<FfiEngineEvent>(extraBufferCapacity = 48)
+    private val _alerts = MutableSharedFlow<FfiEngineEvent>(extraBufferCapacity = 256)
     val alerts = _alerts.asSharedFlow()
+
+    private val listenerMutex = Mutex()
+    private val refreshMutex = Mutex()
 
     @Volatile
     private var activeWifiNetwork: Network? = null
@@ -116,6 +122,15 @@ class LinkJetApp : Application() {
 
     @Volatile
     private var lastShortcutPeerName: String? = null
+
+    @Volatile
+    private var lastTerminalTransferId: String? = null
+
+    @Volatile
+    private var lastAlertProgressMs: Long = 0L
+
+    @Volatile
+    private var autoCheckedUpdatesOnce: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -189,12 +204,32 @@ class LinkJetApp : Application() {
     }
 
     fun updateWifiNetwork(network: Network?, probeIps: List<String>) {
+        val networkChanged = activeWifiNetwork != network
         activeWifiNetwork = network
         lanProbeIps = probeIps
         if (_uiState.value.isListening) {
             appScope.launch {
+                if (networkChanged) {
+                    runCatching { engine.onNetworkChanged() }
+                }
                 runCatching { engine.triggerDiscovery() }
             }
+        }
+    }
+
+    suspend fun ensureListeningStarted() {
+        listenerMutex.withLock {
+            engine.startListening()
+            _uiState.update { it.copy(isListening = true) }
+            refreshStateFromEngineSync()
+        }
+    }
+
+    suspend fun ensureListeningStopped() {
+        listenerMutex.withLock {
+            runCatching { engine.stopListening() }
+            _uiState.update { it.copy(isListening = false, activeTransfer = null) }
+            refreshStateFromEngineSync()
         }
     }
 
@@ -241,34 +276,48 @@ class LinkJetApp : Application() {
         }
     }
 
-    private fun refreshStateFromEngineSync() {
-        val settings = engine.getSettings()
-        val paired = engine.getPairedPeer()
-        val discovered = engine.getDiscoveredPeers()
-        val recent = engine.getRecentTransfers()
-        val destOk = storageBridge.isDestinationConfigured()
-        val folderLabel = storageBridge.getSaveFolderLabel()
+    private suspend fun refreshStateFromEngineSync() {
+        refreshMutex.withLock {
+            val settings = engine.getSettings()
+            val paired = engine.getPairedPeer()
+            val discovered = engine.getDiscoveredPeers()
+            val recent = engine.getRecentTransfers()
+            val destOk = storageBridge.isDestinationConfigured()
+            val folderLabel = storageBridge.getSaveFolderLabel()
 
-        val pairedName = paired?.deviceName
-        if (pairedName != lastShortcutPeerName) {
-            lastShortcutPeerName = pairedName
-            if (pairedName != null) {
-                DirectShareManager.publishPairedLaptop(this, pairedName)
-            } else {
-                DirectShareManager.clearShortcuts(this)
+            val pairedName = paired?.deviceName
+            if (pairedName != lastShortcutPeerName) {
+                lastShortcutPeerName = pairedName
+                if (pairedName != null) {
+                    DirectShareManager.publishPairedLaptop(this, pairedName)
+                } else {
+                    DirectShareManager.clearShortcuts(this)
+                }
+            }
+
+            _uiState.update {
+                it.copy(
+                    deviceName = settings.deviceName,
+                    pairedPeer = paired,
+                    discoveredPeers = discovered,
+                    saveFolderLabel = folderLabel,
+                    destinationConfigured = destOk,
+                    useSubfolder = settings.useLinkjetSubfolder,
+                    recentTransfers = recent
+                )
             }
         }
+    }
 
-        _uiState.update {
-            it.copy(
-                deviceName = settings.deviceName,
-                pairedPeer = paired,
-                discoveredPeers = discovered,
-                saveFolderLabel = folderLabel,
-                destinationConfigured = destOk,
-                useSubfolder = settings.useLinkjetSubfolder,
-                recentTransfers = recent
-            )
+    fun setDeviceName(name: String) {
+        appScope.launch {
+            runCatching {
+                engine.setDeviceName(name)
+                refreshStateFromEngineSync()
+                showSuccessBanner("Device name updated.")
+            }.onFailure { err ->
+                showErrorBanner(err.message ?: "Invalid device name")
+            }
         }
     }
 
@@ -297,9 +346,14 @@ class LinkJetApp : Application() {
     }
 
     fun startPairing(peerId: String) {
+        if (_uiState.value.isPairing) return
+        _uiState.update { it.copy(isPairing = true) }
         appScope.launch {
             runCatching { engine.startPairing(peerId) }
-                .onFailure { err -> showErrorBanner("Pairing error: ${err.message}") }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isPairing = false) }
+                    showErrorBanner("Pairing error: ${err.message}")
+                }
         }
     }
 
@@ -311,7 +365,7 @@ class LinkJetApp : Application() {
     }
 
     fun cancelPairing(sessionId: String) {
-        _uiState.update { it.copy(pinPrompt = null) }
+        _uiState.update { it.copy(pinPrompt = null, isPairing = false) }
         appScope.launch {
             runCatching { engine.cancelPairing(sessionId) }
         }
@@ -382,7 +436,18 @@ class LinkJetApp : Application() {
         }
     }
 
-    fun checkUpdates() {
+    fun checkUpdatesIfNotChecked() {
+        if (autoCheckedUpdatesOnce) return
+        autoCheckedUpdatesOnce = true
+        checkUpdates(silentOnFailure = true)
+    }
+
+    fun checkUpdates(silentOnFailure: Boolean = false) {
+        if (_uiState.value.updateUi is UpdateUiState.Checking ||
+            _uiState.value.updateUi is UpdateUiState.Downloading
+        ) {
+            return
+        }
         _uiState.update { it.copy(updateUi = UpdateUiState.Checking) }
         appScope.launch {
             val res = runCatching { AppUpdater.checkLatestRelease() }
@@ -390,18 +455,22 @@ class LinkJetApp : Application() {
                 st.copy(
                     updateUi = res.fold(
                         onSuccess = { rel -> if (rel != null) UpdateUiState.Available(rel) else UpdateUiState.UpToDate },
-                        onFailure = { UpdateUiState.Error(it.message ?: "Update check failed") }
+                        onFailure = {
+                            if (silentOnFailure) UpdateUiState.Idle
+                            else UpdateUiState.Error(it.message ?: "Update check failed")
+                        }
                     )
                 )
             }
         }
     }
 
-    fun downloadAndInstallUpdate(context: Context, apkUrl: String) {
+    fun downloadAndInstallUpdate(apkUrl: String) {
+        val prevState = _uiState.value.updateUi
         _uiState.update { it.copy(updateUi = UpdateUiState.Downloading(0f)) }
         appScope.launch {
             val res = runCatching {
-                AppUpdater.downloadAndPromptInstall(context, apkUrl) { pct ->
+                AppUpdater.downloadAndPromptInstall(applicationContext, apkUrl) { pct ->
                     _uiState.update { it.copy(updateUi = UpdateUiState.Downloading(pct)) }
                 }
             }
@@ -409,7 +478,15 @@ class LinkJetApp : Application() {
                 st.copy(
                     updateUi = res.fold(
                         onSuccess = { UpdateUiState.Idle },
-                        onFailure = { UpdateUiState.Error(it.message ?: "APK update failed") }
+                        onFailure = { err ->
+                            val msg = err.message ?: "APK update failed"
+                            if (msg.contains("Install unknown apps") && prevState is UpdateUiState.Available) {
+                                showErrorBanner(msg)
+                                prevState
+                            } else {
+                                UpdateUiState.Error(msg)
+                            }
+                        }
                     )
                 )
             }
@@ -433,7 +510,15 @@ class LinkJetApp : Application() {
     }
 
     private fun handleCoreEvent(event: FfiEngineEvent) {
-        _alerts.tryEmit(event)
+        if (event is FfiEngineEvent.TransferProgress) {
+            val now = System.currentTimeMillis()
+            if (now - lastAlertProgressMs >= 300L) {
+                lastAlertProgressMs = now
+                _alerts.tryEmit(event)
+            }
+        } else {
+            _alerts.tryEmit(event)
+        }
         when (event) {
             is FfiEngineEvent.PeerDiscovered,
             is FfiEngineEvent.PeerLost -> refreshStateFromEngineAsync()
@@ -441,6 +526,7 @@ class LinkJetApp : Application() {
             is FfiEngineEvent.PairingPinDisplay -> {
                 _uiState.update {
                     it.copy(
+                        isPairing = true,
                         pinPrompt = PinPromptUi(
                             sessionId = event.sessionId,
                             peerName = event.peerName,
@@ -453,6 +539,7 @@ class LinkJetApp : Application() {
             is FfiEngineEvent.PairingPinInputRequired -> {
                 _uiState.update {
                     it.copy(
+                        isPairing = false,
                         pinPrompt = PinPromptUi(
                             sessionId = event.sessionId,
                             peerName = event.peerName,
@@ -466,6 +553,7 @@ class LinkJetApp : Application() {
             is FfiEngineEvent.PairingCompleted -> {
                 _uiState.update {
                     it.copy(
+                        isPairing = false,
                         pinPrompt = null,
                         statusBanner = "Paired with ${event.peerName}",
                         statusIsError = false
@@ -477,6 +565,7 @@ class LinkJetApp : Application() {
             is FfiEngineEvent.PairingFailed -> {
                 _uiState.update {
                     it.copy(
+                        isPairing = false,
                         pinPrompt = null,
                         statusBanner = "Pairing failed: ${event.reason}",
                         statusIsError = true
@@ -487,6 +576,7 @@ class LinkJetApp : Application() {
             is FfiEngineEvent.Unpaired -> {
                 _uiState.update {
                     it.copy(
+                        isPairing = false,
                         pinPrompt = null,
                         activeTransfer = null,
                         statusBanner = "Device unpaired.",
@@ -506,6 +596,9 @@ class LinkJetApp : Application() {
             }
 
             is FfiEngineEvent.TransferStarted -> {
+                if (lastTerminalTransferId == event.transferId) {
+                    lastTerminalTransferId = null
+                }
                 _uiState.update {
                     it.copy(
                         activeTransfer = ActiveTransferUi(
@@ -520,11 +613,21 @@ class LinkJetApp : Application() {
             }
 
             is FfiEngineEvent.TransferProgress -> {
-                _uiState.update {
-                    it.copy(
+                if (lastTerminalTransferId == event.transferId) {
+                    return
+                }
+                _uiState.update { st ->
+                    val prev = st.activeTransfer
+                    val doneLong = event.bytesDone.toLong()
+                    val monotonicDone = if (prev != null && prev.transferId == event.transferId) {
+                        maxOf(prev.bytesDone, doneLong)
+                    } else {
+                        doneLong
+                    }
+                    st.copy(
                         activeTransfer = ActiveTransferUi(
                             transferId = event.transferId,
-                            bytesDone = event.bytesDone.toLong(),
+                            bytesDone = monotonicDone,
                             totalBytes = event.totalBytes.toLong(),
                             speedMbps = event.speedBps / (1024.0 * 1024.0),
                             outgoing = event.outgoing
@@ -538,6 +641,7 @@ class LinkJetApp : Application() {
             }
 
             is FfiEngineEvent.TransferCompleted -> {
+                lastTerminalTransferId = event.transferId
                 _uiState.update {
                     it.copy(
                         activeTransfer = null,
@@ -549,6 +653,7 @@ class LinkJetApp : Application() {
             }
 
             is FfiEngineEvent.TransferCancelled -> {
+                lastTerminalTransferId = event.transferId
                 _uiState.update {
                     it.copy(
                         activeTransfer = null,

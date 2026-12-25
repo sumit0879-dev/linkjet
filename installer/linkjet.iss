@@ -42,7 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription: "Shortcuts:"
 Name: "contextmenu"; Description: "Add ""Send via LinkJet"" to File & Folder Right-Click menu"; GroupDescription: "System Integration:"
 Name: "autostart"; Description: "Start LinkJet automatically with Windows"; GroupDescription: "System Integration:"
-Name: "firewall"; Description: "Allow LinkJet LAN discovery & transfer in Windows Firewall (Private networks)"; GroupDescription: "Network:"; Flags: unchecked
+Name: "firewall"; Description: "Allow LinkJet LAN discovery & transfer in Windows Firewall"; GroupDescription: "Network:"
 
 [Files]
 Source: "..\target\release\linkjet.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,13 +58,14 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\SumitSolanki.LinkJet"; Valu
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LinkJet"; ValueData: """{app}\linkjet.exe"""; Tasks: autostart; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\*\shell\LinkJetSend"; ValueType: string; ValueName: ""; ValueData: "Send via LinkJet"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\LinkJetSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\linkjet.exe,0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\LinkJetSend"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\LinkJetSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\linkjet.exe"" --send ""%1"""; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\LinkJetSend"; ValueType: string; ValueName: ""; ValueData: "Send via LinkJet"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\LinkJetSend"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\linkjet.exe,0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\LinkJetSend"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\LinkJetSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\linkjet.exe"" --send ""%1"""; Tasks: contextmenu
 
 [Run]
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LinkJet-TCP"" dir=in action=allow profile=private protocol=TCP localport=48556"; Tasks: firewall; Flags: runhidden; StatusMsg: "Configuring Windows Firewall..."
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LinkJet-UDP"" dir=in action=allow profile=private protocol=UDP localport=48555"; Tasks: firewall; Flags: runhidden
-Filename: "{app}\linkjet.exe"; Description: "Launch LinkJet"; Flags: nowait postinstall skipifsilent
-Filename: "{app}\linkjet.exe"; Parameters: "--updated"; Flags: nowait skipifnotsilent
+Filename: "cmd.exe"; Parameters: "/C netsh advfirewall firewall delete rule name=""LinkJet-TCP"" >nul 2>&1 & netsh advfirewall firewall delete rule name=""LinkJet-UDP"" >nul 2>&1 & netsh advfirewall firewall add rule name=""LinkJet-TCP"" dir=in action=allow profile=private,public protocol=TCP localport=48556 & netsh advfirewall firewall add rule name=""LinkJet-UDP"" dir=in action=allow profile=private,public protocol=UDP localport=48555"; Tasks: firewall; Flags: runhidden; StatusMsg: "Configuring Windows Firewall..."
+Filename: "{app}\linkjet.exe"; Description: "Launch LinkJet"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\linkjet.exe"; Parameters: "--updated"; Flags: nowait skipifnotsilent runasoriginaluser

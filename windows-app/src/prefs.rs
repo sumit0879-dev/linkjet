@@ -51,6 +51,8 @@ impl ThemeId {
 pub struct UiPrefs {
     pub theme: ThemeId,
     pub last_seen_version: Option<String>,
+    #[serde(default)]
+    pub context_menu_initialized: bool,
 }
 
 pub fn load_ui_prefs(data_dir: &Path) -> UiPrefs {

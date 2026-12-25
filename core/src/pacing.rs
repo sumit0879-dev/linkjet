@@ -40,12 +40,12 @@ impl BandwidthPacer {
     }
 
     pub fn current_target_bps(&self) -> f64 {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (g.estimated_capacity_bps * g.headroom).max(MIN_PACER_BPS)
     }
 
     pub fn record_rtt(&self, rtt: Duration) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let baseline = match g.baseline_rtt {
             Some(b) if rtt < b => {
                 g.baseline_rtt = Some(rtt);
@@ -68,7 +68,7 @@ impl BandwidthPacer {
     }
 
     pub fn record_observed_bytes(&self, bytes: u64) {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.window_bytes = g.window_bytes.saturating_add(bytes);
         let elapsed = g.window_start.elapsed();
         if elapsed >= Duration::from_millis(250) {

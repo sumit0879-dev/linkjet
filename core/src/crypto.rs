@@ -58,8 +58,12 @@ impl DeviceIdentity {
         let key_der = ck.key_pair.serialize_der();
         let fingerprint = sha256_fingerprint(&cert_der);
 
-        fs::write(&cert_path, &cert_der)?;
-        fs::write(&key_path, &key_der)?;
+        let cert_tmp = base_dir.join("identity.cert.der.tmp");
+        let key_tmp = base_dir.join("identity.key.der.tmp");
+        fs::write(&cert_tmp, &cert_der)?;
+        fs::write(&key_tmp, &key_der)?;
+        fs::rename(&cert_tmp, &cert_path)?;
+        fs::rename(&key_tmp, &key_path)?;
 
         Ok(Self {
             cert_der,

@@ -15,6 +15,7 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.linkjet.app.LinkJetApp
@@ -27,6 +28,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import uniffi.linkjet_core.FfiEngineEvent
 import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 class LinkJetForegroundService : Service() {
@@ -35,6 +38,8 @@ class LinkJetForegroundService : Service() {
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var notificationManager: NotificationManager
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     @Volatile
     private var activeNetwork: Network? = null
@@ -59,8 +64,49 @@ class LinkJetForegroundService : Service() {
         override fun onLost(network: Network) {
             if (network == activeNetwork) {
                 activeNetwork = null
-                (application as LinkJetApp).updateWifiNetwork(null, emptyList())
+                // Fall back to Hotspot/SoftAP interface subnet probes instead of empty list
+                (application as LinkJetApp).updateWifiNetwork(null, collectLocalLanProbeIps())
             }
+        }
+    }
+
+    private fun acquireTransferLocks() {
+        runCatching {
+            if (wakeLock == null) {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkJet:TransferWake").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(15 * 60 * 1000L)
+            }
+        }
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "LinkJet:TransferWifi").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        }
+    }
+
+    private fun releaseTransferLocks() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
         }
     }
 
@@ -108,6 +154,9 @@ class LinkJetForegroundService : Service() {
             }
         }
 
+        val app = application as LinkJetApp
+        app.updateWifiNetwork(null, collectLocalLanProbeIps())
+
         val wifiReq = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -116,19 +165,18 @@ class LinkJetForegroundService : Service() {
             connectivityManager.registerNetworkCallback(wifiReq, networkCallback)
         }
 
-        val app = application as LinkJetApp
         app.appScope.launch {
             if (serviceGen.get() != myGen) return@launch
             try {
-                app.engine.startListening()
-                app.setListeningState(true)
+                app.ensureListeningStarted()
             } catch (t: Throwable) {
                 postAlertNotification(
-                    NOTIF_ALERT_ID,
+                    nextAlertId(),
                     "LinkJet Listener Error",
                     t.message ?: "Failed to start listener",
                     highPriority = true
                 )
+                stopSelf()
             }
         }
 
@@ -152,23 +200,39 @@ class LinkJetForegroundService : Service() {
                     }
 
                     is FfiEngineEvent.DestinationNotConfigured -> postAlertNotification(
-                        NOTIF_ALERT_ID,
+                        nextAlertId(),
                         "Select Save Folder",
                         "Tap to pick a destination folder for incoming LinkJet files.",
                         highPriority = true
                     )
 
                     is FfiEngineEvent.TransferStarted -> {
+                        acquireTransferLocks()
                         if (!event.outgoing) {
                             receivedBatchCount = 0
                         }
+                        postTransferProgressNotification(event.outgoing, 0, event.totalBytes.toLong(), 0.0)
+                    }
+
+                    is FfiEngineEvent.TransferProgress -> {
+                        val pct = if (event.totalBytes > 0uL) {
+                            ((event.bytesDone.toDouble() / event.totalBytes.toDouble()) * 100.0)
+                                .toInt()
+                                .coerceIn(0, 100)
+                        } else 0
+                        postTransferProgressNotification(
+                            event.outgoing,
+                            pct,
+                            event.totalBytes.toLong(),
+                            event.speedBps / (1024.0 * 1024.0)
+                        )
                     }
 
                     is FfiEngineEvent.FileCommitted -> if (!event.outgoing) {
                         receivedBatchCount++
                         if (receivedBatchCount == 1) {
                             postAlertNotification(
-                                NOTIF_ALERT_ID,
+                                NOTIF_BATCH_ALERT_ID,
                                 "Received ${event.fileName}",
                                 "Saved to ${event.finalPath}",
                                 highPriority = false
@@ -177,30 +241,51 @@ class LinkJetForegroundService : Service() {
                     }
 
                     is FfiEngineEvent.TransferCompleted -> {
-                        if (!event.outgoing && receivedBatchCount > 1) {
+                        releaseTransferLocks()
+                        notificationManager.cancel(NOTIF_TRANSFER_ID)
+                        if (event.outgoing) {
                             postAlertNotification(
-                                NOTIF_ALERT_ID,
-                                "Received $receivedBatchCount files",
-                                "All files verified and saved via LinkJet.",
+                                nextAlertId(),
+                                "Sent via LinkJet",
+                                "Files sent and verified.",
                                 highPriority = false
                             )
+                        } else {
+                            if (receivedBatchCount > 1) {
+                                postAlertNotification(
+                                    NOTIF_BATCH_ALERT_ID,
+                                    "Received $receivedBatchCount files",
+                                    "All files verified and saved via LinkJet.",
+                                    highPriority = false
+                                )
+                            }
+                            receivedBatchCount = 0
                         }
-                        receivedBatchCount = 0
                     }
 
-                    is FfiEngineEvent.TransferCancelled -> postAlertNotification(
-                        NOTIF_ALERT_ID,
-                        "LinkJet Transfer Cancelled",
-                        "Transfer was cancelled.",
-                        highPriority = false
-                    )
+                    is FfiEngineEvent.TransferCancelled -> {
+                        releaseTransferLocks()
+                        notificationManager.cancel(NOTIF_TRANSFER_ID)
+                        receivedBatchCount = 0
+                        postAlertNotification(
+                            nextAlertId(),
+                            "LinkJet Transfer Cancelled",
+                            "Transfer was cancelled.",
+                            highPriority = false
+                        )
+                    }
 
-                    is FfiEngineEvent.TransferError -> postAlertNotification(
-                        NOTIF_ALERT_ID,
-                        "LinkJet Transfer Error",
-                        event.message,
-                        highPriority = true
-                    )
+                    is FfiEngineEvent.TransferError -> {
+                        releaseTransferLocks()
+                        notificationManager.cancel(NOTIF_TRANSFER_ID)
+                        receivedBatchCount = 0
+                        postAlertNotification(
+                            nextAlertId(),
+                            "LinkJet Transfer Error",
+                            event.message,
+                            highPriority = true
+                        )
+                    }
 
                     else -> {}
                 }
@@ -209,21 +294,36 @@ class LinkJetForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_CANCEL_TRANSFER -> {
+                val app = application as LinkJetApp
+                app.cancelActiveTransfer()
+                return START_STICKY
+            }
         }
         (application as LinkJetApp).triggerDiscovery()
         return START_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        postAlertNotification(
+            nextAlertId(),
+            "LinkJet Listener Paused",
+            "Android paused background sync after 6 hours. Tap to resume LinkJet.",
+            highPriority = true
+        )
         stopSelf()
         super.onTimeout(startId, fgsType)
     }
 
     override fun onDestroy() {
         val deadGen = serviceGen.get()
+        releaseTransferLocks()
+        notificationManager.cancel(NOTIF_TRANSFER_ID)
         try {
             connectivityManager.unregisterNetworkCallback(networkCallback)
         } catch (_: Throwable) {
@@ -239,8 +339,7 @@ class LinkJetForegroundService : Service() {
         val app = application as LinkJetApp
         app.appScope.launch {
             if (serviceGen.get() == deadGen) {
-                app.engine.stopListening()
-                app.setListeningState(false)
+                app.ensureListeningStopped()
             }
         }
         super.onDestroy()
@@ -249,15 +348,113 @@ class LinkJetForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun extractProbeIps(lp: LinkProperties?): List<String> {
-        if (lp == null) return emptyList()
-        val ips = mutableListOf<String>()
-        for (route in lp.routes) {
-            val gw = route.gateway
-            if (gw is Inet4Address && !gw.isAnyLocalAddress && !gw.isLoopbackAddress) {
-                gw.hostAddress?.let { ips.add(it) }
+        val ips = LinkedHashSet<String>()
+        if (lp != null) {
+            for (route in lp.routes) {
+                val gw = route.gateway
+                if (gw is Inet4Address && !gw.isAnyLocalAddress && !gw.isLoopbackAddress) {
+                    gw.hostAddress?.let { ips.add(it) }
+                }
+            }
+            for (la in lp.linkAddresses) {
+                val addr = la.address
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                    val bcast = computeBroadcast(addr, la.prefixLength)
+                    if (bcast != null) ips.add(bcast)
+                }
             }
         }
-        return ips
+        ips.addAll(collectLocalLanProbeIps())
+        return ips.toList()
+    }
+
+    private fun collectLocalLanProbeIps(): List<String> {
+        val ips = LinkedHashSet<String>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
+            while (ifaces.hasMoreElements()) {
+                val ni = ifaces.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                val n = ni.name.lowercase(Locale.US)
+                // Focus on Wi-Fi / Hotspot SoftAP / P2P / Ethernet LAN interfaces (skip cellular rmnet/ccmni).
+                val isLan = n.startsWith("wlan") || n.startsWith("ap") || n.startsWith("softap") ||
+                    n.startsWith("swlan") || n.startsWith("p2p") || n.startsWith("eth")
+                if (!isLan) continue
+                for (ia in ni.interfaceAddresses) {
+                    val addr = ia.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        ia.broadcast?.hostAddress?.let { ips.add(it) }
+                        computeBroadcast(addr, ia.networkPrefixLength.toInt())?.let { ips.add(it) }
+                    }
+                }
+            }
+        }
+        return ips.toList()
+    }
+
+    private fun computeBroadcast(addr: Inet4Address, prefixLen: Int): String? {
+        if (prefixLen <= 0 || prefixLen >= 32) return null
+        val bytes = addr.address
+        val ipInt = ((bytes[0].toInt() and 0xFF) shl 24) or
+            ((bytes[1].toInt() and 0xFF) shl 16) or
+            ((bytes[2].toInt() and 0xFF) shl 8) or
+            (bytes[3].toInt() and 0xFF)
+        val mask = (-1) shl (32 - prefixLen)
+        val bcast = ipInt or mask.inv()
+        return String.format(
+            Locale.US,
+            "%d.%d.%d.%d",
+            (bcast ushr 24) and 0xFF,
+            (bcast ushr 16) and 0xFF,
+            (bcast ushr 8) and 0xFF,
+            bcast and 0xFF
+        )
+    }
+
+    private fun nextAlertId(): Int {
+        return 1010 + (alertSeq.getAndIncrement() % 20)
+    }
+
+    private fun postTransferProgressNotification(
+        outgoing: Boolean,
+        pct: Int,
+        totalBytes: Long,
+        speedMbps: Double
+    ) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            NOTIF_TRANSFER_ID,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val cancelIntent = PendingIntent.getService(
+            this,
+            NOTIF_TRANSFER_ID + 1,
+            Intent(this, LinkJetForegroundService::class.java).apply {
+                action = ACTION_CANCEL_TRANSFER
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val dir = if (outgoing) "Sending via LinkJet" else "Receiving via LinkJet"
+        val body = if (totalBytes > 0L) {
+            String.format(Locale.US, "%d%% • %.1f MB/s", pct, speedMbps)
+        } else {
+            "Preparing transfer..."
+        }
+        val notif = NotificationCompat.Builder(this, CHANNEL_LISTENER)
+            .setSmallIcon(R.drawable.ic_stat_linkjet)
+            .setContentTitle(dir)
+            .setContentText(body)
+            .setProgress(100, pct, totalBytes <= 0L)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Cancel", cancelIntent)
+            .build()
+        notificationManager.notify(NOTIF_TRANSFER_ID, notif)
     }
 
     private fun createChannels() {
@@ -329,13 +526,16 @@ class LinkJetForegroundService : Service() {
     companion object {
         const val ACTION_START = "com.linkjet.app.ACTION_START"
         const val ACTION_STOP = "com.linkjet.app.ACTION_STOP"
+        const val ACTION_CANCEL_TRANSFER = "com.linkjet.app.ACTION_CANCEL_TRANSFER"
         private const val CHANNEL_LISTENER = "linkjet_listener"
         private const val CHANNEL_ALERTS = "linkjet_alerts"
         private const val NOTIF_SERVICE_ID = 1001
         private const val NOTIF_PIN_ID = 1002
-        private const val NOTIF_ALERT_ID = 1003
+        private const val NOTIF_BATCH_ALERT_ID = 1003
+        private const val NOTIF_TRANSFER_ID = 1004
 
         private val serviceGen = AtomicInteger(0)
+        private val alertSeq = AtomicInteger(0)
 
         fun start(context: Context) {
             val intent = Intent(context, LinkJetForegroundService::class.java).apply {

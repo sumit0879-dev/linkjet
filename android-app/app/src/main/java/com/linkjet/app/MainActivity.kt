@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,13 +45,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -72,11 +75,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -89,7 +94,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,7 +105,12 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -108,6 +118,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.linkjet.app.service.LinkJetForegroundService
 import uniffi.linkjet_core.FfiTransferRecord
+import java.util.Locale
 
 private enum class DashboardTab(val label: String, val icon: ImageVector) {
     TRANSFER("Transfer", Icons.Rounded.SwapHoriz),
@@ -126,6 +137,7 @@ private data class AppPalette(
     val textMuted: Color,
     val success: Color,
     val danger: Color,
+    val dangerBg: Color,
     val warning: Color,
     val accentText: Color,
     val isLight: Boolean
@@ -143,6 +155,7 @@ private fun paletteFor(themeId: ThemeId): AppPalette = when (themeId) {
         textMuted = Color(0xFF94A3B8),
         success = Color(0xFF34D399),
         danger = Color(0xFFFB7185),
+        dangerBg = Color(0xFFBE185D),
         warning = Color(0xFFFBBF24),
         accentText = Color(0xFF090D16),
         isLight = false
@@ -159,6 +172,7 @@ private fun paletteFor(themeId: ThemeId): AppPalette = when (themeId) {
         textMuted = Color(0xFFA8A29E),
         success = Color(0xFF4ADE80),
         danger = Color(0xFFF43F5E),
+        dangerBg = Color(0xFFBE123C),
         warning = Color(0xFFFACC15),
         accentText = Color(0xFF100C08),
         isLight = false
@@ -175,6 +189,7 @@ private fun paletteFor(themeId: ThemeId): AppPalette = when (themeId) {
         textMuted = Color(0xFF94B8AC),
         success = Color(0xFF34D399),
         danger = Color(0xFFFB7185),
+        dangerBg = Color(0xFFBE123C),
         warning = Color(0xFFFBBF24),
         accentText = Color(0xFF07110E),
         isLight = false
@@ -191,6 +206,7 @@ private fun paletteFor(themeId: ThemeId): AppPalette = when (themeId) {
         textMuted = Color(0xFFBA9CA8),
         success = Color(0xFF34D399),
         danger = Color(0xFFEF4444),
+        dangerBg = Color(0xFFB91C1C),
         warning = Color(0xFFFBBF24),
         accentText = Color.White,
         isLight = false
@@ -207,6 +223,7 @@ private fun paletteFor(themeId: ThemeId): AppPalette = when (themeId) {
         textMuted = Color(0xFF64748B),
         success = Color(0xFF10B981),
         danger = Color(0xFFE11D48),
+        dangerBg = Color(0xFFBE123C),
         warning = Color(0xFFD97706),
         accentText = Color.White,
         isLight = true
@@ -282,9 +299,11 @@ private fun LinkJetDashboard(
     p: AppPalette
 ) {
     val context = LocalContext.current
-    var activeTab by remember { mutableStateOf(DashboardTab.TRANSFER) }
-    var confirmUnpair by remember { mutableStateOf(false) }
-    var notifDenied by remember { mutableStateOf(false) }
+    var activeTabName by rememberSaveable { mutableStateOf(DashboardTab.TRANSFER.name) }
+    val activeTab = DashboardTab.entries.firstOrNull { it.name == activeTabName } ?: DashboardTab.TRANSFER
+    var confirmUnpair by rememberSaveable { mutableStateOf(false) }
+    var confirmClearHistory by rememberSaveable { mutableStateOf(false) }
+    var notifDenied by rememberSaveable { mutableStateOf(false) }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -322,12 +341,13 @@ private fun LinkJetDashboard(
                 app,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
+            notifDenied = !granted
             if (!granted) {
                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
         app.refreshStateFromEngineAsync()
-        app.checkUpdates()
+        app.checkUpdatesIfNotChecked()
     }
 
     // Overlays
@@ -363,14 +383,49 @@ private fun LinkJetDashboard(
                         confirmUnpair = false
                         app.unpair()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.danger)
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.dangerBg,
+                        contentColor = Color.White
+                    )
                 ) {
-                    Text("Unpair now", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Unpair now", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmUnpair = false }) {
                     Text("Keep paired", color = p.textMuted)
+                }
+            }
+        )
+    }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            containerColor = p.surface,
+            titleContentColor = p.textPrimary,
+            textContentColor = p.textMuted,
+            onDismissRequest = { confirmClearHistory = false },
+            title = { Text("Clear transfer history?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text("This clears the recorded list inside LinkJet. Saved files on your device are not deleted.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmClearHistory = false
+                        app.clearHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.dangerBg,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text("Clear all", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) {
+                    Text("Cancel", color = p.textMuted)
                 }
             }
         )
@@ -388,50 +443,64 @@ private fun LinkJetDashboard(
         containerColor = p.bg,
         topBar = {
             Box(
+                contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
                     .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
-                TopHeaderBar(
-                    p = p,
-                    isListening = state.isListening,
-                    isOnline = state.pairedPeer?.online == true,
-                    peerName = state.pairedPeer?.deviceName,
-                    isTransferring = state.activeTransfer != null,
-                    onToggleListener = { enabled ->
-                        app.setUserWantedListener(enabled)
-                        if (enabled) LinkJetForegroundService.start(app)
-                        else LinkJetForegroundService.stop(app)
-                    }
-                )
+                Box(modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp)) {
+                    TopHeaderBar(
+                        p = p,
+                        isListening = state.isListening,
+                        isOnline = state.pairedPeer?.online == true,
+                        peerName = state.pairedPeer?.deviceName,
+                        isTransferring = state.activeTransfer != null,
+                        onToggleListener = { enabled ->
+                            app.setUserWantedListener(enabled)
+                            if (enabled) LinkJetForegroundService.start(app)
+                            else LinkJetForegroundService.stop(app)
+                        }
+                    )
+                }
             }
         },
         bottomBar = {
-            BottomTabBar(
-                p = p,
-                activeTab = activeTab,
-                historyCount = state.recentTransfers.size,
-                hasUpdate = state.updateUi is UpdateUiState.Available,
-                onSelect = { activeTab = it }
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(p.surface)
+            ) {
+                BottomTabBar(
+                    p = p,
+                    activeTab = activeTab,
+                    historyCount = state.recentTransfers.size,
+                    hasUpdate = state.updateUi is UpdateUiState.Available,
+                    onSelect = { activeTabName = it.name }
+                )
+            }
         }
     ) { padding ->
-        LazyColumn(
+        Box(
+            contentAlignment = Alignment.TopCenter,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp)
+                .displayCutoutPadding()
         ) {
-            item {
-                AnimatedVisibility(
-                    visible = state.statusBanner != null,
-                    enter = fadeIn(),
-                    exit = fadeOut()
-                ) {
-                    state.statusBanner?.let { banner ->
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 640.dp)
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 18.dp)
+            ) {
+                if (state.statusBanner != null) {
+                    item(key = "status_banner") {
+                        val banner = state.statusBanner
                         val tint = if (state.statusIsError) p.danger else p.success
                         Card(
                             colors = CardDefaults.cardColors(containerColor = tint.copy(alpha = 0.14f)),
@@ -458,7 +527,6 @@ private fun LinkJetDashboard(
                         }
                     }
                 }
-            }
 
             when (activeTab) {
                 DashboardTab.TRANSFER -> {
@@ -507,11 +575,14 @@ private fun LinkJetDashboard(
                                     Column(horizontalAlignment = Alignment.End) {
                                         Button(
                                             onClick = { confirmUnpair = true },
-                                            colors = ButtonDefaults.buttonColors(containerColor = p.danger),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = p.dangerBg,
+                                                contentColor = Color.White
+                                            ),
                                             shape = RoundedCornerShape(10.dp),
                                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                                         ) {
-                                            Text("Unpair", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                            Text("Unpair", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                                         }
                                         if (!peer.online) {
                                             Spacer(Modifier.height(4.dp))
@@ -538,13 +609,21 @@ private fun LinkJetDashboard(
                                         fontSize = 16.sp,
                                         color = p.textPrimary
                                     )
-                                    TextButton(onClick = { app.triggerDiscovery() }) {
-                                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Scan LAN", color = p.accent, fontSize = 12.5.sp)
+                                    if (state.isListening) {
+                                        TextButton(onClick = { app.triggerDiscovery() }) {
+                                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = p.accent, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Scan LAN", color = p.accent, fontSize = 12.5.sp)
+                                        }
                                     }
                                 }
-                                if (state.discoveredPeers.isEmpty()) {
+                                if (!state.isListening) {
+                                    Text(
+                                        "Listener is paused. Turn on the switch above to detect your Windows laptop over Hotspot or Wi-Fi.",
+                                        color = p.textMuted,
+                                        fontSize = 12.5.sp
+                                    )
+                                } else if (state.discoveredPeers.isEmpty()) {
                                     Text(
                                         "Connect your phone and Windows laptop to the same Hotspot or Wi-Fi to detect automatically.",
                                         color = p.textMuted,
@@ -578,12 +657,21 @@ private fun LinkJetDashboard(
                                                 )
                                             }
                                             Button(
+                                                enabled = !state.isPairing,
                                                 onClick = { app.startPairing(d.deviceId) },
-                                                colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = p.accent,
+                                                    contentColor = p.accentText,
+                                                    disabledContainerColor = p.surface,
+                                                    disabledContentColor = p.textMuted
+                                                ),
                                                 shape = RoundedCornerShape(10.dp),
                                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                                             ) {
-                                                Text("Pair", color = p.accentText, fontWeight = FontWeight.Bold)
+                                                Text(
+                                                    if (state.isPairing) "Pairing..." else "Pair",
+                                                    fontWeight = FontWeight.Bold
+                                                )
                                             }
                                         }
                                     }
@@ -595,7 +683,8 @@ private fun LinkJetDashboard(
                     // Quick Send Card
                     item {
                         StyledCard(p) {
-                            val canSend = state.pairedPeer != null && !state.preparingSend
+                            val peerOnline = state.pairedPeer?.online == true
+                            val canSend = peerOnline && !state.preparingSend
                             Text(
                                 "Send Files or Folders",
                                 fontWeight = FontWeight.Bold,
@@ -604,10 +693,10 @@ private fun LinkJetDashboard(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                if (state.pairedPeer != null) {
-                                    "Transfer directly over LAN or use Android's Share Sheet anytime."
-                                } else {
-                                    "Pair your Windows laptop above first to start transferring."
+                                when {
+                                    peerOnline -> "Transfer directly over LAN or use Android's Share Sheet anytime."
+                                    state.pairedPeer != null -> "Waiting for ${state.pairedPeer.deviceName} on Hotspot or Wi-Fi..."
+                                    else -> "Pair your Windows laptop above first to start transferring."
                                 },
                                 color = p.textMuted,
                                 fontSize = 12.5.sp
@@ -636,34 +725,43 @@ private fun LinkJetDashboard(
                                 Button(
                                     enabled = canSend,
                                     onClick = { sendFilesPicker.launch(arrayOf("*/*")) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = p.accent),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = p.accent,
+                                        contentColor = p.accentText,
+                                        disabledContainerColor = p.surfaceAlt,
+                                        disabledContentColor = p.textMuted
+                                    ),
                                     shape = RoundedCornerShape(12.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
-                                    Icon(Icons.Rounded.UploadFile, contentDescription = null, tint = p.accentText, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         "Send files",
-                                        color = p.accentText,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Button(
+                                OutlinedButton(
                                     enabled = canSend,
                                     onClick = { sendFolderPicker.launch(null) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = p.accentSecondary),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = p.surfaceAlt,
+                                        contentColor = p.textPrimary,
+                                        disabledContainerColor = p.surfaceAlt,
+                                        disabledContentColor = p.textMuted
+                                    ),
+                                    border = BorderStroke(1.3.dp, if (canSend) p.accent else p.border),
                                     shape = RoundedCornerShape(12.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                                 ) {
-                                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text(
                                         "Send folder",
-                                        color = Color.White,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
@@ -729,14 +827,17 @@ private fun LinkJetDashboard(
                             )
                             if (state.recentTransfers.isNotEmpty()) {
                                 Button(
-                                    onClick = { app.clearHistory() },
-                                    colors = ButtonDefaults.buttonColors(containerColor = p.danger),
+                                    onClick = { confirmClearHistory = true },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = p.dangerBg,
+                                        contentColor = Color.White
+                                    ),
                                     shape = RoundedCornerShape(10.dp),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Clear history", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                                    Text("Clear history", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                                 }
                             }
                         }
@@ -767,17 +868,17 @@ private fun LinkJetDashboard(
                             }
                         }
                     } else {
-                        itemsIndexed(
+                        items(
                             items = state.recentTransfers,
-                            key = { idx, r -> "${idx}_${r.id}_${r.fileName}" }
-                        ) { _, rec ->
+                            key = { r -> "${r.id}_${r.fileName}_${r.timestampUnix}" }
+                        ) { rec ->
                             RecentTransferRow(p, rec)
                         }
                     }
                 }
 
                 DashboardTab.SETTINGS -> {
-                    // Theme Selector
+                    // Theme Selector & Device Name
                     item {
                         StyledCard(p) {
                             Text(
@@ -786,12 +887,6 @@ private fun LinkJetDashboard(
                                 fontSize = 16.sp,
                                 color = p.textPrimary
                             )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Device on LAN: ${state.deviceName}",
-                                color = p.textMuted,
-                                fontSize = 12.5.sp
-                            )
                             Spacer(Modifier.height(10.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(ThemeId.entries, key = { it.id }) { theme ->
@@ -799,6 +894,7 @@ private fun LinkJetDashboard(
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         modifier = Modifier
+                                            .heightIn(min = 48.dp)
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(if (selected) p.surfaceAlt else p.bg)
                                             .border(
@@ -806,7 +902,11 @@ private fun LinkJetDashboard(
                                                 color = if (selected) p.accent else p.border,
                                                 shape = RoundedCornerShape(12.dp)
                                             )
-                                            .clickable { app.setTheme(theme) }
+                                            .selectable(
+                                                selected = selected,
+                                                role = Role.RadioButton,
+                                                onClick = { app.setTheme(theme) }
+                                            )
                                             .padding(horizontal = 12.dp, vertical = 9.dp)
                                     ) {
                                         Box(
@@ -822,6 +922,42 @@ private fun LinkJetDashboard(
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                             fontSize = 13.sp
                                         )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            var nameDraft by rememberSaveable(state.deviceName) {
+                                mutableStateOf(state.deviceName)
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedTextField(
+                                    value = nameDraft,
+                                    onValueChange = { if (it.length <= 64) nameDraft = it },
+                                    singleLine = true,
+                                    label = { Text("Device Name on LAN", color = p.textMuted) },
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = p.textPrimary,
+                                        unfocusedTextColor = p.textPrimary,
+                                        focusedBorderColor = p.accent,
+                                        unfocusedBorderColor = p.border
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (nameDraft.trim() != state.deviceName && nameDraft.isNotBlank()) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Button(
+                                        onClick = { app.setDeviceName(nameDraft) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = p.accent,
+                                            contentColor = p.accentText
+                                        ),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Text("Save", fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
@@ -919,13 +1055,14 @@ private fun LinkJetDashboard(
                             updateUi = state.updateUi,
                             onCheck = { app.checkUpdates() },
                             onWhatsNew = { app.openWhatsNew() },
-                            onInstall = { url -> app.downloadAndInstallUpdate(context, url) }
+                            onInstall = { url -> app.downloadAndInstallUpdate(url) }
                         )
                     }
                 }
             }
         }
     }
+}
 }
 
 @Composable
@@ -951,16 +1088,21 @@ private fun TopHeaderBar(
     isTransferring: Boolean,
     onToggleListener: (Boolean) -> Unit
 ) {
-    val inf = rememberInfiniteTransition(label = "pulse")
-    val pulse by inf.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1700, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ring"
-    )
+    val pulse = if (isListening) {
+        val inf = rememberInfiniteTransition(label = "pulse")
+        val anim by inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(1700, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "ring"
+        )
+        anim
+    } else {
+        0f
+    }
     val orbColor = when {
         !isListening -> p.textMuted
         isTransferring -> p.accentSecondary
@@ -997,7 +1139,7 @@ private fun TopHeaderBar(
                         )
                     }
                     drawCircle(color = p.accent, radius = 16.dp.toPx(), center = c)
-                    // Lightning bolt path
+                    // Lightning bolt path in high-contrast p.accentText
                     val s = size.width
                     val path = Path().apply {
                         moveTo(s * 0.56f, s * 0.24f)
@@ -1008,7 +1150,7 @@ private fun TopHeaderBar(
                         lineTo(s * 0.50f, s * 0.46f)
                         close()
                     }
-                    drawPath(path, color = Color.White)
+                    drawPath(path, color = p.accentText)
                 }
             }
             Spacer(Modifier.width(12.dp))
@@ -1035,6 +1177,9 @@ private fun TopHeaderBar(
             Switch(
                 checked = isListening,
                 onCheckedChange = onToggleListener,
+                modifier = Modifier.semantics {
+                    contentDescription = "Background LAN listener"
+                },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = p.accentText,
                     checkedTrackColor = p.accent
@@ -1052,46 +1197,70 @@ private fun BottomTabBar(
     hasUpdate: Boolean,
     onSelect: (DashboardTab) -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(p.surface)
-            .border(1.dp, p.border)
-            .navigationBarsPadding()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        DashboardTab.entries.forEach { tab ->
-            val selected = activeTab == tab
-            val badge = when {
-                tab == DashboardTab.HISTORY && historyCount > 0 -> " ($historyCount)"
-                tab == DashboardTab.SETTINGS && hasUpdate -> " •"
-                else -> ""
-            }
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (selected) p.accent else Color.Transparent)
-                    .clickable { onSelect(tab) }
-                    .padding(vertical = 10.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = tab.icon,
-                    contentDescription = tab.label,
-                    tint = if (selected) p.accentText else p.textMuted,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    "${tab.label}$badge",
-                    color = if (selected) p.accentText else p.textMuted,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    fontSize = 13.sp,
-                    maxLines = 1
-                )
+        HorizontalDivider(thickness = 1.dp, color = p.border)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 640.dp)
+                .align(Alignment.CenterHorizontally)
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            DashboardTab.entries.forEach { tab ->
+                val selectedTab = activeTab == tab
+                val badge = when {
+                    tab == DashboardTab.HISTORY && historyCount > 0 -> " ($historyCount)"
+                    tab == DashboardTab.SETTINGS && hasUpdate -> " !"
+                    else -> ""
+                }
+                val talkBackDesc = when {
+                    tab == DashboardTab.SETTINGS && hasUpdate -> "Settings, update available"
+                    tab == DashboardTab.HISTORY && historyCount > 0 -> "History, $historyCount items"
+                    else -> tab.label
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selectedTab) p.accent else Color.Transparent)
+                        .selectable(
+                            selected = selectedTab,
+                            role = Role.Tab,
+                            onClick = { onSelect(tab) }
+                        )
+                        .semantics {
+                            selected = selectedTab
+                            contentDescription = talkBackDesc
+                        }
+                        .padding(horizontal = 6.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = tab.icon,
+                        contentDescription = null,
+                        tint = if (selectedTab) p.accentText else p.textMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "${tab.label}$badge",
+                        color = if (selectedTab) p.accentText else p.textMuted,
+                        fontWeight = if (selectedTab) FontWeight.Bold else FontWeight.Medium,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -1122,7 +1291,13 @@ private fun ActiveTransferCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "$dirLabel • ${String.format("%.1f", transfer.speedMbps)} MB/s (${(rawPct * 100).toInt()}%)",
+                        String.format(
+                            Locale.US,
+                            "%s • %.1f MB/s (%d%%)",
+                            dirLabel,
+                            transfer.speedMbps,
+                            (rawPct * 100).toInt()
+                        ),
                         color = p.accent,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.5.sp
@@ -1136,13 +1311,16 @@ private fun ActiveTransferCard(
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = onCancel,
-                    colors = ButtonDefaults.buttonColors(containerColor = p.danger),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.dangerBg,
+                        contentColor = Color.White
+                    ),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Cancel", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text("Cancel", fontWeight = FontWeight.Bold)
                 }
             }
             Spacer(Modifier.height(10.dp))
@@ -1303,7 +1481,7 @@ private fun RecentTransferRow(p: AppPalette, rec: FfiTransferRecord) {
         ) {
             Icon(
                 imageVector = if (rec.outgoing) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
-                contentDescription = null,
+                contentDescription = if (rec.outgoing) "Sent" else "Received",
                 tint = if (rec.outgoing) p.accent else p.success,
                 modifier = Modifier.size(20.dp)
             )
@@ -1344,7 +1522,7 @@ private fun PinDialog(
     onDismiss: () -> Unit,
     onSubmit: (String) -> Unit
 ) {
-    var pinInput by remember(prompt.sessionId, prompt.errorHint) { mutableStateOf("") }
+    var pinInput by rememberSaveable(prompt.sessionId, prompt.errorHint) { mutableStateOf("") }
     AlertDialog(
         containerColor = p.surface,
         titleContentColor = p.textPrimary,
@@ -1391,9 +1569,21 @@ private fun PinDialog(
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) pinInput = it },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                            imeAction = ImeAction.Done
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = { if (pinInput.length == 4) onSubmit(pinInput) }
+                        ),
                         singleLine = true,
-                        label = { Text("4-digit PIN") }
+                        label = { Text("4-digit PIN", color = p.textMuted) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = p.textPrimary,
+                            unfocusedTextColor = p.textPrimary,
+                            focusedBorderColor = p.accent,
+                            unfocusedBorderColor = p.border
+                        )
                     )
                 }
             }
@@ -1402,14 +1592,22 @@ private fun PinDialog(
             if (prompt.displayPin != null) {
                 Button(
                     onClick = onDismiss,
-                    colors = ButtonDefaults.buttonColors(containerColor = p.accent)
-                ) { Text("OK", color = p.accentText, fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.accent,
+                        contentColor = p.accentText
+                    )
+                ) { Text("OK", fontWeight = FontWeight.Bold) }
             } else {
                 Button(
                     enabled = pinInput.length == 4,
                     onClick = { onSubmit(pinInput) },
-                    colors = ButtonDefaults.buttonColors(containerColor = p.accent)
-                ) { Text("Verify & Pair", color = p.accentText, fontWeight = FontWeight.Bold) }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = p.accent,
+                        contentColor = p.accentText,
+                        disabledContainerColor = p.surfaceAlt,
+                        disabledContentColor = p.textMuted
+                    )
+                ) { Text("Verify & Pair", fontWeight = FontWeight.Bold) }
             }
         },
         dismissButton = {
@@ -1466,8 +1664,8 @@ private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     if (bytes < 1024L) return "$bytes B"
     val kb = bytes / 1024.0
-    if (kb < 1024.0) return String.format("%.1f KB", kb)
+    if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
     val mb = kb / 1024.0
-    if (mb < 1024.0) return String.format("%.1f MB", mb)
-    return String.format("%.2f GB", mb / 1024.0)
+    if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+    return String.format(Locale.US, "%.2f GB", mb / 1024.0)
 }

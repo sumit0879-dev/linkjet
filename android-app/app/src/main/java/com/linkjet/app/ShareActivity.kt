@@ -2,9 +2,14 @@ package com.linkjet.app
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import com.linkjet.app.service.LinkJetForegroundService
 import kotlinx.coroutines.Dispatchers
@@ -14,12 +19,57 @@ import kotlinx.coroutines.withContext
 
 class ShareActivity : Activity() {
 
+    @Volatile
+    private var handled = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        showPreparingView()
+        handleShareIntent(intent)
+    }
 
-        val uris = extractUris(intent)
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!handled) {
+            handleShareIntent(intent)
+        }
+    }
+
+    private fun showPreparingView() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#CC0F172A"))
+            val pad = (resources.displayMetrics.density * 24).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        val spinner = ProgressBar(this)
+        val label = TextView(this).apply {
+            text = "Sending via LinkJet..."
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            val left = (resources.displayMetrics.density * 14).toInt()
+            setPadding(left, 0, 0, 0)
+        }
+        root.addView(spinner)
+        root.addView(label)
+        setContentView(root)
+    }
+
+    private fun handleShareIntent(shareIntent: Intent?) {
+        val uris = extractUris(shareIntent)
         if (uris.isEmpty()) {
-            startActivity(Intent(this, MainActivity::class.java))
+            val sharedText = shareIntent?.getStringExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrBlank()) {
+                Toast.makeText(
+                    this,
+                    "LinkJet transfers files & folders. Share a file instead.",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                startActivity(Intent(this, MainActivity::class.java))
+            }
             finish()
             return
         }
@@ -32,28 +82,44 @@ class ShareActivity : Activity() {
             return
         }
 
-        LinkJetForegroundService.start(this)
-        Toast.makeText(this, "Sending ${uris.size} item(s) via LinkJet...", Toast.LENGTH_SHORT).show()
+        handled = true
+        runCatching { LinkJetForegroundService.start(this) }
 
         app.appScope.launch {
             try {
-                // Allow foreground service & Wi-Fi discovery brief startup window on cold start
+                // Keep ShareActivity alive until temporary URI permissions are opened into FDs!
                 var waitMs = 0
-                while (!app.uiState.value.isListening && waitMs < 2000) {
+                while (!app.uiState.value.isListening && waitMs < 3500) {
                     delay(100)
                     waitMs += 100
                 }
                 val fdItems = app.storageBridge.openOutgoingFdItems(uris)
                 if (fdItems.isNotEmpty()) {
                     app.engine.sendFdItems(fdItems)
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            applicationContext,
+                            "Sending ${fdItems.size} item(s) via LinkJet...",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(applicationContext, "LinkJet error: ${t.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        applicationContext,
+                        "LinkJet error: ${t.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } finally {
+                withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed) {
+                        finish()
+                    }
                 }
             }
         }
-        finish()
     }
 
     private fun extractUris(intent: Intent?): List<Uri> {

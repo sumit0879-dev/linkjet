@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
@@ -67,11 +68,13 @@ class AndroidStorageBridge(private val context: Context) {
         val desiredName = parts.last()
         val uniqueName = resolveUniqueDocName(currentDir, desiredName)
         val ext = desiredName.substringAfterLast('.', "").lowercase()
-        val mime = if (ext.isNotEmpty()) {
-            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val mappedMime = if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
         } else {
-            "application/octet-stream"
+            null
         }
+        // Use "*/*" for unknown extensions so Android's ExternalStorageProvider does not append ".bin".
+        val mime = mappedMime ?: "*/*"
 
         val targetDoc = currentDir.createFile(mime, uniqueName) ?: return null
 
@@ -118,6 +121,28 @@ class AndroidStorageBridge(private val context: Context) {
     }
 
     private fun openSeekableFd(uri: Uri, safeName: String): Pair<ParcelFileDescriptor, Long> {
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_FLAGS)
+                        if (idx >= 0) {
+                            val flags = c.getInt(idx)
+                            if ((flags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT) != 0) {
+                                throw IllegalStateException("Virtual cloud file '$safeName' must be downloaded first.")
+                            }
+                        }
+                    }
+                }
+            }.onFailure { if (it is IllegalStateException) throw it }
+        }
+
         val pfd = context.contentResolver.openFileDescriptor(uri, "r")
         if (pfd != null) {
             val statSize = pfd.statSize
@@ -187,8 +212,9 @@ class AndroidStorageBridge(private val context: Context) {
             ?: throw IllegalStateException("Cannot access selected folder")
         val rootName = sanitizeSegment(rootDoc.name ?: "Folder")
         val opened = mutableListOf<Triple<ParcelFileDescriptor, String, Long>>()
+        val usedRelPaths = HashSet<String>()
         try {
-            collectDocFiles(rootDoc, rootName, opened)
+            collectDocFiles(rootDoc, rootName, opened, usedRelPaths)
             return opened.map { (pfd, relPath, size) ->
                 FfiSendFdItem(
                     rawFd = pfd.detachFd(),
@@ -210,16 +236,27 @@ class AndroidStorageBridge(private val context: Context) {
     private fun collectDocFiles(
         dir: DocumentFile,
         relPrefix: String,
-        out: MutableList<Triple<ParcelFileDescriptor, String, Long>>
+        out: MutableList<Triple<ParcelFileDescriptor, String, Long>>,
+        usedRelPaths: HashSet<String>
     ) {
         for (child in dir.listFiles()) {
             val seg = sanitizeSegment(child.name ?: continue)
-            val childRel = "$relPrefix/$seg"
             if (child.isDirectory) {
-                collectDocFiles(child, childRel, out)
+                collectDocFiles(child, "$relPrefix/$seg", out, usedRelPaths)
             } else if (child.isFile) {
-                val (pfd, len) = openSeekableFd(child.uri, seg)
-                out.add(Triple(pfd, childRel, len.coerceAtLeast(0L)))
+                var uniqueSeg = seg
+                var candidateRel = "$relPrefix/$uniqueSeg"
+                if (!usedRelPaths.add(candidateRel.lowercase())) {
+                    val dot = seg.lastIndexOf('.')
+                    val stem = if (dot > 0) seg.substring(0, dot) else seg
+                    val ext = if (dot > 0) seg.substring(dot) else ""
+                    var idx = 1
+                    while (!usedRelPaths.add("$relPrefix/$stem ($idx)$ext".lowercase())) idx++
+                    uniqueSeg = "$stem ($idx)$ext"
+                    candidateRel = "$relPrefix/$uniqueSeg"
+                }
+                val (pfd, len) = openSeekableFd(child.uri, uniqueSeg)
+                out.add(Triple(pfd, candidateRel, len.coerceAtLeast(0L)))
             }
         }
     }

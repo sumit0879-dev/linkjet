@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, ConfigStore, TransferRecord, TrustedPeer};
 use crate::crypto::{generate_pin, sha256_fingerprint, DeviceIdentity, GlobalPairingGate};
-use crate::net_utils::{configure_socket, NetworkHooks};
+use crate::net_utils::{configure_socket, DefaultNetworkHooks, NetworkHooks};
 use crate::storage::{sanitize_rel_path, StorageCommitter};
 use crate::transfer::state::{StagedFileHandle, TransferStateStore};
 use crate::transfer::stream_io::{pwrite_all, write_control_msg, ControlFrameReader};
@@ -16,7 +16,7 @@ use linkjet_protocol::transfer::{
 use rand::RngCore;
 use rustls::ServerConfig;
 use socket2::SockRef;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -61,25 +61,73 @@ pub(crate) struct ActiveIncomingTransfer {
     transfer_id: [u8; 16],
     total_bytes: u64,
     bytes_received: AtomicU64,
+    highest_bytes_received: AtomicU64,
     session_bytes_received: AtomicU64,
     started_at: Instant,
     files: HashMap<u32, Arc<ActiveFileEntry>>,
     committed_count: AtomicU64,
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
+    failed_reason: Mutex<Option<String>>,
+    terminal_emitted: AtomicBool,
 }
 
 impl ActiveIncomingTransfer {
+    fn set_failed(&self, reason: String) {
+        if let Ok(mut g) = self.failed_reason.lock() {
+            if g.is_none() {
+                *g = Some(reason);
+            }
+        }
+        let _ = self.cancel_tx.send(true);
+        for entry in self.files.values() {
+            entry.all_chunks_done.notify_waiters();
+        }
+    }
+
+    fn take_failed_reason(&self) -> Option<String> {
+        self.failed_reason.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn emit_complete_once(&self, cb: &dyn ReceiverCallbacks) {
+        if !self.terminal_emitted.swap(true, Ordering::AcqRel) {
+            cb.on_transfer_complete(self.transfer_id);
+        }
+    }
+
+    fn emit_cancelled_once(&self, cb: &dyn ReceiverCallbacks) {
+        if !self.terminal_emitted.swap(true, Ordering::AcqRel) {
+            cb.on_transfer_cancelled(self.transfer_id);
+        }
+    }
+
+    fn emit_error_once(&self, cb: &dyn ReceiverCallbacks, msg: String) {
+        if !self.terminal_emitted.swap(true, Ordering::AcqRel) {
+            cb.on_transfer_error(msg);
+        }
+    }
+
     fn cleanup_uncommitted_staging(&self) {
+        let mut to_remove = Vec::new();
         for entry in self.files.values() {
             if entry.committed.load(Ordering::Acquire) {
                 continue;
             }
-            *entry.part_file.lock().unwrap() = None;
-            let _ = std::fs::remove_file(&entry.part_path);
-            let state_file = entry.part_path.with_extension("linkjet-state");
-            let _ = std::fs::remove_file(state_file);
+            *entry.part_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            to_remove.push(entry.part_path.clone());
+            to_remove.push(entry.part_path.with_extension("linkjet-state"));
             entry.all_chunks_done.notify_waiters();
+        }
+        for path in to_remove {
+            // Brief retry handles Windows async spawn_blocking write handle release.
+            for attempt in 0..5 {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) if attempt < 4 => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -104,18 +152,36 @@ impl TransferServer {
         hooks: Arc<dyn NetworkHooks>,
         callbacks: Arc<dyn ReceiverCallbacks>,
     ) -> Result<Self> {
-        let socket = if bind_addr.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        socket.set_reuseaddr(true)?;
-        {
-            let sock_ref = SockRef::from(&socket);
-            configure_socket(&sock_ref, false, hooks.as_ref())?;
+        let mut bound_listener = None;
+        let mut last_bind_err = None;
+        for attempt in 0..5 {
+            let socket = if bind_addr.is_ipv4() {
+                TcpSocket::new_v4()?
+            } else {
+                TcpSocket::new_v6()?
+            };
+            #[cfg(not(windows))]
+            socket.set_reuseaddr(true)?;
+            {
+                // Passive wildcard listener MUST stay unbound to a specific Wi-Fi Network
+                // so incoming connections work across Hotspot AP & Wi-Fi network changes.
+                let sock_ref = SockRef::from(&socket);
+                configure_socket(&sock_ref, false, &DefaultNetworkHooks)?;
+            }
+            match socket.bind(bind_addr) {
+                Ok(()) => {
+                    bound_listener = Some(socket.listen(64)?);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 4 => {
+                    last_bind_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        socket.bind(bind_addr)?;
-        let listener = socket.listen(64)?;
+        let listener = bound_listener
+            .ok_or_else(|| last_bind_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AddrInUse)))?;
         let local_addr = listener.local_addr()?;
 
         let acceptor = TlsAcceptor::from(server_cfg);
@@ -136,7 +202,10 @@ impl TransferServer {
                         if *shutdown_rx.borrow() { break; }
                     },
                     res = listener.accept() => {
-                        let Ok((tcp, _peer_addr)) = res else { continue; };
+                        let Ok((tcp, _peer_addr)) = res else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
                         let acceptor = acceptor.clone();
                         let identity = identity.clone();
                         let app_cfg = app_cfg.clone();
@@ -241,7 +310,10 @@ async fn handle_connection(
     active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
     pairing_gate: Arc<GlobalPairingGate>,
 ) -> Result<()> {
-    let mut tls = acceptor.accept(tcp).await?;
+    let _ = hooks;
+    let mut tls = tokio::time::timeout(Duration::from_secs(15), acceptor.accept(tcp))
+        .await
+        .map_err(|_| anyhow!("TLS accept handshake timed out"))??;
     let peer_fp = {
         let certs = tls
             .get_ref()
@@ -255,7 +327,9 @@ async fn handle_connection(
     };
 
     let mut role = [0u8; 1];
-    tls.read_exact(&mut role).await?;
+    tokio::time::timeout(Duration::from_secs(15), tls.read_exact(&mut role))
+        .await
+        .map_err(|_| anyhow!("stream role preamble timed out"))??;
 
     match role[0] {
         STREAM_ROLE_CONTROL => {
@@ -309,51 +383,111 @@ async fn handle_control_stream(
     pairing_gate: Arc<GlobalPairingGate>,
 ) -> Result<()> {
     let mut pending_peer_meta: Option<(Uuid, String, linkjet_protocol::discovery::Platform)> = None;
-    let mut current_transfer: Option<Arc<ActiveIncomingTransfer>> = None;
+    struct TransferDropGuard {
+        tr: Option<Arc<ActiveIncomingTransfer>>,
+        active_transfers: Arc<Mutex<HashMap<[u8; 16], Arc<ActiveIncomingTransfer>>>>,
+        callbacks: Arc<dyn ReceiverCallbacks>,
+    }
+    impl Drop for TransferDropGuard {
+        fn drop(&mut self) {
+            if let Some(tr) = self.tr.take() {
+                if let Ok(mut map) = self.active_transfers.lock() {
+                    map.remove(&tr.transfer_id);
+                }
+                if !tr.terminal_emitted.load(Ordering::Acquire) {
+                    let _ = tr.cancel_tx.send(true);
+                    tr.cleanup_uncommitted_staging();
+                    if let Some(reason) = tr.take_failed_reason() {
+                        tr.emit_error_once(&*self.callbacks, reason);
+                    } else {
+                        tr.emit_error_once(
+                            &*self.callbacks,
+                            "Sender disconnected before transfer completed".to_string(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let mut transfer_guard = TransferDropGuard {
+        tr: None,
+        active_transfers: active_transfers.clone(),
+        callbacks: callbacks.clone(),
+    };
     let mut frame_reader = ControlFrameReader::new();
-    let mut transfer_finished = false;
+    let mut queued_trailers: VecDeque<(u32, [u8; 32])> = VecDeque::new();
 
     loop {
-        let msg = if let Some(ref tr) = current_transfer {
+        let msg = if let Some(ref tr) = transfer_guard.tr {
             let mut cancel_rx = tr.cancel_rx.clone();
             if *cancel_rx.borrow() {
-                let _ = write_control_msg(
-                    &mut tls,
-                    &ControlMsg::TransferCancelled {
-                        transfer_id: tr.transfer_id,
-                    },
-                )
-                .await;
-                tr.cleanup_uncommitted_staging();
-                callbacks.on_transfer_cancelled(tr.transfer_id);
+                if let Some(reason) = tr.take_failed_reason() {
+                    let _ = write_control_msg(
+                        &mut tls,
+                        &ControlMsg::TransferFailed {
+                            transfer_id: tr.transfer_id,
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    tr.cleanup_uncommitted_staging();
+                    tr.emit_error_once(&*callbacks, reason);
+                } else {
+                    let _ = write_control_msg(
+                        &mut tls,
+                        &ControlMsg::TransferCancelled {
+                            transfer_id: tr.transfer_id,
+                        },
+                    )
+                    .await;
+                    tr.cleanup_uncommitted_staging();
+                    tr.emit_cancelled_once(&*callbacks);
+                }
                 break;
             }
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        let _ = write_control_msg(
-                            &mut tls,
-                            &ControlMsg::TransferCancelled {
-                                transfer_id: tr.transfer_id,
-                            },
-                        ).await;
-                        tr.cleanup_uncommitted_staging();
-                        callbacks.on_transfer_cancelled(tr.transfer_id);
+                        if let Some(reason) = tr.take_failed_reason() {
+                            let _ = write_control_msg(
+                                &mut tls,
+                                &ControlMsg::TransferFailed {
+                                    transfer_id: tr.transfer_id,
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await;
+                            tr.cleanup_uncommitted_staging();
+                            tr.emit_error_once(&*callbacks, reason);
+                        } else {
+                            let _ = write_control_msg(
+                                &mut tls,
+                                &ControlMsg::TransferCancelled {
+                                    transfer_id: tr.transfer_id,
+                                },
+                            ).await;
+                            tr.cleanup_uncommitted_staging();
+                            tr.emit_cancelled_once(&*callbacks);
+                        }
                         break;
                     }
                     continue;
                 }
-                res = frame_reader.next_msg(&mut tls) => {
+                res = tokio::time::timeout(Duration::from_secs(30), frame_reader.next_msg(&mut tls)) => {
                     match res {
-                        Ok(m) => m,
-                        Err(_) => break,
+                        Ok(Ok(m)) => m,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            tr.set_failed("Connection timed out (peer unreachable)".to_string());
+                            continue;
+                        }
                     }
                 }
             }
         } else {
-            match frame_reader.next_msg(&mut tls).await {
-                Ok(m) => m,
-                Err(_) => break,
+            match tokio::time::timeout(Duration::from_secs(240), frame_reader.next_msg(&mut tls)).await {
+                Ok(Ok(m)) => m,
+                _ => break,
             }
         };
 
@@ -482,12 +616,11 @@ async fn handle_control_stream(
                 }
             }
             ControlMsg::TransferCancelled { transfer_id } => {
-                if let Some(ref tr) = current_transfer {
+                if let Some(ref tr) = transfer_guard.tr {
                     if tr.transfer_id == transfer_id {
                         let _ = tr.cancel_tx.send(true);
                         tr.cleanup_uncommitted_staging();
-                        transfer_finished = true;
-                        callbacks.on_transfer_cancelled(transfer_id);
+                        tr.emit_cancelled_once(&*callbacks);
                         break;
                     }
                 }
@@ -505,7 +638,11 @@ async fn handle_control_stream(
                     break;
                 }
 
-                if !committer.is_configured() {
+                let committer_check = committer.clone();
+                let dest_ok = tokio::task::spawn_blocking(move || committer_check.is_configured())
+                    .await
+                    .unwrap_or(false);
+                if !dest_ok {
                     callbacks.on_destination_missing();
                     write_control_msg(
                         &mut tls,
@@ -519,11 +656,8 @@ async fn handle_control_stream(
                 }
                 let staging_dir = committer.staging_dir();
 
-                let state_store = TransferStateStore::new(staging_dir);
-                let mut files_map = HashMap::new();
-                let mut resume_states: Vec<FileResumeState> = Vec::with_capacity(offer.files.len());
-                let mut pre_done_bytes = 0u64;
-
+                let mut validated_files = Vec::with_capacity(offer.files.len());
+                let mut seen_rel = HashSet::with_capacity(offer.files.len());
                 for fmeta in &offer.files {
                     if fmeta.chunk_size == 0
                         || fmeta.chunk_size as usize > CHUNK_SIZE
@@ -555,69 +689,101 @@ async fn handle_control_stream(
                             return Ok(());
                         }
                     };
-                    let handle = state_store.open_or_resume(
-                        fmeta.file_id,
-                        &fmeta.rel_path,
-                        fmeta.size,
-                        fmeta.total_chunks,
-                        fmeta.quick_hash,
-                    )?;
-                    let rs = handle.resume_state();
-                    let mut done_chunks = 0u64;
-                    for c in 0..fmeta.total_chunks {
-                        if rs.is_completed(c) {
-                            done_chunks += 1;
-                            let chunk_len = if c + 1 == fmeta.total_chunks {
-                                fmeta.size - (c as u64 * fmeta.chunk_size as u64)
-                            } else {
-                                fmeta.chunk_size as u64
-                            };
-                            pre_done_bytes += chunk_len;
-                        }
+                    if !seen_rel.insert(sanitized.to_string_lossy().to_ascii_lowercase()) {
+                        write_control_msg(
+                            &mut tls,
+                            &ControlMsg::TransferRejected {
+                                transfer_id: offer.transfer_id,
+                                reason: RejectReason::ProtocolError(format!(
+                                    "duplicate relative path in offer: {}",
+                                    fmeta.rel_path
+                                )),
+                            },
+                        )
+                        .await?;
+                        return Ok(());
                     }
-
-                    let part_path = handle.part_path().to_path_buf();
-                    let part_file = Arc::new(
-                        OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(&part_path)?,
-                    );
-
-                    files_map.insert(
-                        fmeta.file_id,
-                        Arc::new(ActiveFileEntry {
-                            meta: fmeta.clone(),
-                            sanitized_rel: sanitized,
-                            part_file: Mutex::new(Some(part_file)),
-                            part_path,
-                            state: Mutex::new(handle),
-                            dirty_chunks: Mutex::new(0),
-                            completed_chunks: AtomicU64::new(done_chunks),
-                            committed: AtomicBool::new(false),
-                            all_chunks_done: Notify::new(),
-                        }),
-                    );
-                    resume_states.push(rs);
+                    validated_files.push((fmeta.clone(), sanitized));
                 }
+
+                let prep_res = tokio::task::spawn_blocking(move || -> Result<(HashMap<u32, Arc<ActiveFileEntry>>, Vec<FileResumeState>, u64)> {
+                    let state_store = TransferStateStore::new(staging_dir);
+                    let mut files_map = HashMap::with_capacity(validated_files.len());
+                    let mut resume_states = Vec::with_capacity(validated_files.len());
+                    let mut pre_done_bytes = 0u64;
+
+                    for (fmeta, sanitized) in validated_files {
+                        let handle = state_store.open_or_resume(
+                            fmeta.file_id,
+                            &fmeta.rel_path,
+                            fmeta.size,
+                            fmeta.total_chunks,
+                            fmeta.quick_hash,
+                        )?;
+                        let rs = handle.resume_state();
+                        let mut done_chunks = 0u64;
+                        for c in 0..fmeta.total_chunks {
+                            if rs.is_completed(c) {
+                                done_chunks += 1;
+                                let chunk_len = if c + 1 == fmeta.total_chunks {
+                                    fmeta.size - (c as u64 * fmeta.chunk_size as u64)
+                                } else {
+                                    fmeta.chunk_size as u64
+                                };
+                                pre_done_bytes += chunk_len;
+                            }
+                        }
+
+                        let part_path = handle.part_path().to_path_buf();
+                        let part_file = Arc::new(
+                            OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&part_path)?,
+                        );
+
+                        files_map.insert(
+                            fmeta.file_id,
+                            Arc::new(ActiveFileEntry {
+                                meta: fmeta,
+                                sanitized_rel: sanitized,
+                                part_file: Mutex::new(Some(part_file)),
+                                part_path,
+                                state: Mutex::new(handle),
+                                dirty_chunks: Mutex::new(0),
+                                completed_chunks: AtomicU64::new(done_chunks),
+                                committed: AtomicBool::new(false),
+                                all_chunks_done: Notify::new(),
+                            }),
+                        );
+                        resume_states.push(rs);
+                    }
+                    Ok((files_map, resume_states, pre_done_bytes))
+                })
+                .await??;
+
+                let (files_map, resume_states, pre_done_bytes) = prep_res;
 
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let transfer = Arc::new(ActiveIncomingTransfer {
                     transfer_id: offer.transfer_id,
                     total_bytes: offer.total_bytes,
                     bytes_received: AtomicU64::new(pre_done_bytes),
+                    highest_bytes_received: AtomicU64::new(pre_done_bytes),
                     session_bytes_received: AtomicU64::new(0),
                     started_at: Instant::now(),
                     files: files_map,
                     committed_count: AtomicU64::new(0),
                     cancel_tx,
                     cancel_rx,
+                    failed_reason: Mutex::new(None),
+                    terminal_emitted: AtomicBool::new(false),
                 });
                 active_transfers
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .insert(offer.transfer_id, transfer.clone());
-                current_transfer = Some(transfer);
+                transfer_guard.tr = Some(transfer);
                 callbacks.on_transfer_started(offer.transfer_id, offer.total_bytes);
 
                 write_control_msg(
@@ -634,192 +800,227 @@ async fn handle_control_stream(
                 file_id,
                 full_blake3,
             } => {
-                let Some(ref tr) = current_transfer else {
+                let Some(tr) = transfer_guard.tr.clone() else {
                     continue;
                 };
                 if tr.transfer_id != transfer_id {
                     continue;
                 }
-                let Some(entry) = tr.files.get(&file_id).cloned() else {
-                    continue;
-                };
+                queued_trailers.push_back((file_id, full_blake3));
 
-                tracing::info!("receiver: FileTrailer received for file_id={file_id}");
-                let mut cancel_rx = tr.cancel_rx.clone();
-                loop {
-                    let notified = entry.all_chunks_done.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if *cancel_rx.borrow() {
-                        tr.cleanup_uncommitted_staging();
-                        callbacks.on_transfer_cancelled(transfer_id);
-                        return Ok(());
-                    }
-                    if entry.completed_chunks.load(Ordering::Acquire) >= entry.meta.total_chunks as u64 {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = cancel_rx.changed() => {
-                            if *cancel_rx.borrow() {
+                while let Some((cur_fid, cur_hash)) = queued_trailers.pop_front() {
+                    let Some(entry) = tr.files.get(&cur_fid).cloned() else {
+                        continue;
+                    };
+
+                    tracing::info!("receiver: FileTrailer received for file_id={cur_fid}");
+                    let mut cancel_rx = tr.cancel_rx.clone();
+                    loop {
+                        let notified = entry.all_chunks_done.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if *cancel_rx.borrow() {
+                            if let Some(reason) = tr.take_failed_reason() {
+                                let _ = write_control_msg(
+                                    &mut tls,
+                                    &ControlMsg::TransferFailed {
+                                        transfer_id,
+                                        reason: reason.clone(),
+                                    },
+                                )
+                                .await;
+                                tr.cleanup_uncommitted_staging();
+                                tr.emit_error_once(&*callbacks, reason);
+                            } else {
                                 let _ = write_control_msg(
                                     &mut tls,
                                     &ControlMsg::TransferCancelled { transfer_id },
-                                ).await;
+                                )
+                                .await;
                                 tr.cleanup_uncommitted_staging();
-                                callbacks.on_transfer_cancelled(transfer_id);
-                                return Ok(());
+                                tr.emit_cancelled_once(&*callbacks);
                             }
+                            return Ok(());
                         }
-                        msg_res = frame_reader.next_msg(&mut tls) => {
-                            match msg_res {
-                                Ok(ControlMsg::TransferCancelled { transfer_id: cid }) if cid == transfer_id => {
-                                    let _ = tr.cancel_tx.send(true);
-                                    tr.cleanup_uncommitted_staging();
-                                    callbacks.on_transfer_cancelled(transfer_id);
-                                    return Ok(());
-                                }
-                                Ok(_) => {}
-                                Err(_) => {
-                                    active_transfers.lock().unwrap().remove(&transfer_id);
-                                    callbacks.on_transfer_error("Sender disconnected mid-transfer".to_string());
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        _ = notified => {}
-                    }
-                }
-                tracing::info!("receiver: all chunks present for file_id={file_id}");
-
-                let part_path = entry.part_path.clone();
-                let hash_ok = tokio::task::spawn_blocking(move || -> Result<bool> {
-                    let mut f = File::open(&part_path)?;
-                    let mut hasher = blake3::Hasher::new();
-                    let mut buf = vec![0u8; IO_SLICE_SIZE];
-                    loop {
-                        let n = f.read(&mut buf)?;
-                        if n == 0 {
+                        if entry.completed_chunks.load(Ordering::Acquire) >= entry.meta.total_chunks as u64 {
                             break;
                         }
-                        hasher.update(&buf[..n]);
+                        tokio::select! {
+                            _ = cancel_rx.changed() => {
+                                continue;
+                            }
+                            msg_res = tokio::time::timeout(Duration::from_secs(30), frame_reader.next_msg(&mut tls)) => {
+                                match msg_res {
+                                    Ok(Ok(ControlMsg::Ping(ts))) => {
+                                        let _ = write_control_msg(&mut tls, &ControlMsg::Pong(ts)).await;
+                                    }
+                                    Ok(Ok(ControlMsg::FileTrailer { transfer_id: tid, file_id: fid, full_blake3: fb })) if tid == transfer_id => {
+                                        queued_trailers.push_back((fid, fb));
+                                    }
+                                    Ok(Ok(ControlMsg::TransferCancelled { transfer_id: cid })) if cid == transfer_id => {
+                                        let _ = tr.cancel_tx.send(true);
+                                        tr.cleanup_uncommitted_staging();
+                                        tr.emit_cancelled_once(&*callbacks);
+                                        return Ok(());
+                                    }
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(_)) => {
+                                        tr.cleanup_uncommitted_staging();
+                                        tr.emit_error_once(&*callbacks, "Sender disconnected mid-transfer".to_string());
+                                        return Ok(());
+                                    }
+                                    Err(_) => {
+                                        tr.set_failed("Timed out waiting for chunks or heartbeat from sender".to_string());
+                                    }
+                                }
+                            }
+                            _ = notified => {}
+                        }
                     }
-                    Ok(*hasher.finalize().as_bytes() == full_blake3)
-                })
-                .await??;
+                    tracing::info!("receiver: all chunks present for file_id={cur_fid}");
 
-                if !hash_ok {
-                    write_control_msg(
-                        &mut tls,
-                        &ControlMsg::TransferFailed {
-                            transfer_id,
-                            reason: format!("BLAKE3 mismatch on {}", entry.meta.rel_path),
-                        },
-                    )
-                    .await?;
-                    break;
-                }
-
-                *entry.part_file.lock().unwrap() = None;
-
-                let use_subfolder = app_cfg
-                    .lock()
-                    .map(|c| c.use_linkjet_subfolder)
-                    .unwrap_or(false);
-                let mut final_path = None;
-                let mut last_err = None;
-                for _ in 0..10 {
-                    let committer_cl = committer.clone();
-                    let part_p = entry.part_path.clone();
-                    let rel_p = entry.sanitized_rel.clone();
-                    let res = tokio::task::spawn_blocking(move || {
-                        committer_cl.commit_file(&part_p, &rel_p, use_subfolder)
+                    let part_path = entry.part_path.clone();
+                    let hash_ok = tokio::task::spawn_blocking(move || -> Result<bool> {
+                        let mut f = File::open(&part_path)?;
+                        let mut hasher = blake3::Hasher::new();
+                        let mut buf = vec![0u8; IO_SLICE_SIZE];
+                        loop {
+                            let n = f.read(&mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        Ok(*hasher.finalize().as_bytes() == cur_hash)
                     })
-                    .await?;
-                    match res {
-                        Ok(p) => {
-                            final_path = Some(p);
-                            break;
-                        }
-                        Err(e) => {
-                            last_err = Some(e);
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                        }
-                    }
-                }
-                let final_path = match final_path {
-                    Some(p) => p,
-                    None => {
-                        let err_msg = last_err
-                            .map(|e| e.to_string())
-                            .unwrap_or_else(|| "commit failed".to_string());
+                    .await??;
+
+                    if !hash_ok {
+                        let reason = format!("BLAKE3 verification failed on {}", entry.meta.rel_path);
+                        let _ = tr.cancel_tx.send(true);
+                        tr.cleanup_uncommitted_staging();
                         let _ = write_control_msg(
                             &mut tls,
                             &ControlMsg::TransferFailed {
                                 transfer_id,
-                                reason: err_msg.clone(),
+                                reason: reason.clone(),
                             },
                         )
                         .await;
-                        return Err(anyhow!(err_msg));
+                        tr.emit_error_once(&*callbacks, reason);
+                        return Ok(());
                     }
-                };
-                entry.committed.store(true, Ordering::Release);
 
-                let state_file = entry.part_path.with_extension("linkjet-state");
-                let _ = std::fs::remove_file(state_file);
+                    *entry.part_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
-                let file_name = entry
-                    .sanitized_rel
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&entry.meta.rel_path)
-                    .to_string();
+                    let use_subfolder = app_cfg
+                        .lock()
+                        .map(|c| c.use_linkjet_subfolder)
+                        .unwrap_or(false);
+                    let mut final_path = None;
+                    let mut last_err = None;
+                    for _ in 0..25 {
+                        let committer_cl = committer.clone();
+                        let part_p = entry.part_path.clone();
+                        let rel_p = entry.sanitized_rel.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            committer_cl.commit_file(&part_p, &rel_p, use_subfolder)
+                        })
+                        .await?;
+                        match res {
+                            Ok(p) => {
+                                final_path = Some(p);
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                            }
+                        }
+                    }
+                    let final_path = match final_path {
+                        Some(p) => p,
+                        None => {
+                            let err_msg = last_err
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "commit failed".to_string());
+                            let _ = tr.cancel_tx.send(true);
+                            tr.cleanup_uncommitted_staging();
+                            let _ = write_control_msg(
+                                &mut tls,
+                                &ControlMsg::TransferFailed {
+                                    transfer_id,
+                                    reason: err_msg.clone(),
+                                },
+                            )
+                            .await;
+                            tr.emit_error_once(&*callbacks, err_msg.clone());
+                            return Err(anyhow!(err_msg));
+                        }
+                    };
+                    entry.committed.store(true, Ordering::Release);
 
-                let now_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                if let Ok(mut cfg) = app_cfg.lock() {
-                    let peer_name = cfg
-                        .trusted_peer
-                        .as_ref()
-                        .map(|p| p.device_name.clone())
-                        .unwrap_or_else(|| "Peer".to_string());
-                    cfg.recent_transfers.insert(
-                        0,
-                        TransferRecord {
-                            id: hex::encode(transfer_id),
-                            file_name: file_name.clone(),
-                            total_bytes: entry.meta.size,
-                            outgoing: false,
-                            peer_name,
-                            timestamp_unix: now_unix,
-                            success: true,
-                            destination_path: Some(final_path.clone()),
+                    let state_file = entry.part_path.with_extension("linkjet-state");
+                    let _ = std::fs::remove_file(state_file);
+
+                    let file_name = entry
+                        .sanitized_rel
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&entry.meta.rel_path)
+                        .to_string();
+
+                    let now_unix = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if let Ok(mut cfg) = app_cfg.lock() {
+                        let peer_name = cfg
+                            .trusted_peer
+                            .as_ref()
+                            .map(|p| p.device_name.clone())
+                            .unwrap_or_else(|| "Peer".to_string());
+                        cfg.recent_transfers.insert(
+                            0,
+                            TransferRecord {
+                                id: hex::encode(transfer_id),
+                                file_name: file_name.clone(),
+                                total_bytes: entry.meta.size,
+                                outgoing: false,
+                                peer_name,
+                                timestamp_unix: now_unix,
+                                success: true,
+                                destination_path: Some(final_path.clone()),
+                            },
+                        );
+                        cfg.recent_transfers.truncate(30);
+                        let _ = cfg_store.save(&cfg);
+                    }
+
+                    callbacks.on_file_committed(file_name, final_path);
+                    write_control_msg(
+                        &mut tls,
+                        &ControlMsg::FileCommitted {
+                            transfer_id,
+                            file_id: cur_fid,
                         },
-                    );
-                    cfg.recent_transfers.truncate(30);
-                    let _ = cfg_store.save(&cfg);
+                    )
+                    .await?;
+
+                    let committed = tr.committed_count.fetch_add(1, Ordering::AcqRel) + 1;
+                    tracing::info!("receiver: committed file_id={cur_fid} ({committed}/{})", tr.files.len());
+                    if committed as usize == tr.files.len() {
+                        tr.emit_complete_once(&*callbacks);
+                        write_control_msg(&mut tls, &ControlMsg::TransferComplete { transfer_id }).await?;
+                        tracing::info!("receiver: TransferComplete sent");
+                        transfer_guard.tr = None;
+                        if let Ok(mut map) = active_transfers.lock() {
+                            map.remove(&transfer_id);
+                        }
+                        break;
+                    }
                 }
-
-                callbacks.on_file_committed(file_name, final_path);
-                write_control_msg(
-                    &mut tls,
-                    &ControlMsg::FileCommitted {
-                        transfer_id,
-                        file_id,
-                    },
-                )
-                .await?;
-
-                let committed = tr.committed_count.fetch_add(1, Ordering::AcqRel) + 1;
-                tracing::info!("receiver: committed file_id={file_id} ({committed}/{})", tr.files.len());
-                if committed as usize == tr.files.len() {
-                    active_transfers.lock().unwrap().remove(&transfer_id);
-                    transfer_finished = true;
-                    callbacks.on_transfer_complete(transfer_id);
-                    write_control_msg(&mut tls, &ControlMsg::TransferComplete { transfer_id }).await?;
-                    tracing::info!("receiver: TransferComplete sent");
+                if transfer_guard.tr.is_none() {
                     break;
                 }
             }
@@ -827,12 +1028,7 @@ async fn handle_control_stream(
         }
     }
 
-    if let Some(tr) = current_transfer {
-        active_transfers.lock().unwrap().remove(&tr.transfer_id);
-        if !transfer_finished && !*tr.cancel_rx.borrow() {
-            callbacks.on_transfer_error("Sender disconnected before transfer completed".to_string());
-        }
-    }
+    drop(transfer_guard);
     if pending_peer_meta.is_some() {
         pairing_gate.clear_active_session();
         callbacks.on_pairing_failed("Peer disconnected before completing pairing".to_string());
@@ -856,13 +1052,30 @@ async fn handle_data_stream(
 
     let mut transfer = None;
     for _ in 0..40 {
-        if let Some(t) = active_transfers.lock().unwrap().get(&transfer_id).cloned() {
+        if let Some(t) = active_transfers.lock().unwrap_or_else(|e| e.into_inner()).get(&transfer_id).cloned() {
             transfer = Some(t);
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let transfer = transfer.ok_or_else(|| anyhow!("unknown transfer_id on data stream"))?;
+
+    let inner_res = run_data_stream_loop(&mut tls, _stream_idx, &transfer, &*callbacks).await;
+    if let Err(ref e) = inner_res {
+        if !*transfer.cancel_rx.borrow() {
+            transfer.set_failed(format!("Data stream failed: {e}"));
+        }
+    }
+    inner_res
+}
+
+async fn run_data_stream_loop(
+    tls: &mut ServerTlsStream<TcpStream>,
+    _stream_idx: u8,
+    transfer: &Arc<ActiveIncomingTransfer>,
+    callbacks: &dyn ReceiverCallbacks,
+) -> Result<()> {
+    let transfer_id = transfer.transfer_id;
     let mut cancel_rx = transfer.cancel_rx.clone();
 
     let mut hdr_buf = [0u8; ChunkHeader::WIRE_SIZE];
@@ -921,44 +1134,48 @@ async fn handle_data_stream(
             .await
             .map_err(|_| anyhow!("data stream timeout reading payload"))??;
 
-        let actual_hash = *blake3::hash(&chunk_buf[..len]).as_bytes();
-        if actual_hash != hdr.chunk_blake3 {
-            return Err(anyhow!(
-                "chunk integrity failure: file={} chunk={}",
-                hdr.file_id,
-                hdr.chunk_index
-            ));
-        }
-
-        let offset = hdr.chunk_index as u64 * entry.meta.chunk_size as u64;
         let data = chunk_buf[..len].to_vec();
+        let expected_hash = hdr.chunk_blake3;
+        let offset = hdr.chunk_index as u64 * entry.meta.chunk_size as u64;
         let file = entry
             .part_file
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .cloned()
             .ok_or_else(|| anyhow!("part file already closed"))?;
-        tokio::task::spawn_blocking(move || pwrite_all(&file, offset, &data)).await??;
+        let chunk_idx = hdr.chunk_index;
+        let file_id = hdr.file_id;
+        let entry_cl = entry.clone();
+        let cancel_rx_cl = cancel_rx.clone();
 
-        let was_newly_completed = if *cancel_rx.borrow() {
-            false
-        } else {
-            let mut dirty = entry.dirty_chunks.lock().unwrap();
-            let mut state = entry.state.lock().unwrap();
-            let already = state.resume_state().is_completed(hdr.chunk_index);
-            if !already && !*cancel_rx.borrow() {
+        let was_newly_completed = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let actual_hash = *blake3::hash(&data).as_bytes();
+            if actual_hash != expected_hash {
+                return Err(anyhow!(
+                    "chunk integrity failure: file={file_id} chunk={chunk_idx}"
+                ));
+            }
+            pwrite_all(&file, offset, &data)?;
+            if *cancel_rx_cl.borrow() {
+                return Ok(false);
+            }
+            let mut dirty = entry_cl.dirty_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = entry_cl.state.lock().unwrap_or_else(|e| e.into_inner());
+            let already = state.resume_state().is_completed(chunk_idx);
+            if !already && !*cancel_rx_cl.borrow() {
                 *dirty += 1;
-                let next_done = entry.completed_chunks.load(Ordering::Acquire) + 1;
-                if *dirty >= 16 || next_done >= entry.meta.total_chunks as u64 {
+                let next_done = entry_cl.completed_chunks.load(Ordering::Acquire) + 1;
+                if *dirty >= 16 || next_done >= entry_cl.meta.total_chunks as u64 {
                     *dirty = 0;
-                    let _ = state.mark_chunk_completed(hdr.chunk_index);
+                    let _ = state.mark_chunk_completed(chunk_idx);
                 } else {
-                    state.mark_chunk_in_memory(hdr.chunk_index);
+                    state.mark_chunk_in_memory(chunk_idx);
                 }
             }
-            !already
-        };
+            Ok(!already)
+        })
+        .await??;
 
         if was_newly_completed {
             let done_chunks = entry.completed_chunks.fetch_add(1, Ordering::AcqRel) + 1;
@@ -969,13 +1186,17 @@ async fn handle_data_stream(
                 .bytes_received
                 .fetch_add(len as u64, Ordering::AcqRel)
                 + len as u64;
+            let prev_high = transfer
+                .highest_bytes_received
+                .fetch_max(done_bytes, Ordering::AcqRel);
+            let monotonic_done = prev_high.max(done_bytes);
             let session_bytes = transfer
                 .session_bytes_received
                 .fetch_add(len as u64, Ordering::AcqRel)
                 + len as u64;
             let elapsed = transfer.started_at.elapsed().as_secs_f64().max(0.01);
             let bps = session_bytes as f64 / elapsed;
-            callbacks.on_transfer_progress(transfer_id, done_bytes, transfer.total_bytes, bps);
+            callbacks.on_transfer_progress(transfer_id, monotonic_done, transfer.total_bytes, bps);
         }
     }
 
