@@ -1063,6 +1063,7 @@ private fun LinkJetDashboard(
         }
     }
 }
+}
 
 @Composable
 private fun StyledCard(p: AppPalette, content: @Composable () -> Unit) {
